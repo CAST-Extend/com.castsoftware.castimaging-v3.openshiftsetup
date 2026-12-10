@@ -28,3 +28,16 @@
     {{- fail (printf "ERROR: componentPriorityClassName.%s is not a valid component (valid components: %s)." $k (join ", " $components)) }}
   {{- end }}
 {{- end }}
+
+{{/* WorkVolumes.volumes.<component>.<volume> must name an existing work volume */}}
+{{- $workVolumes := dict "console-analysis-node" (list "carl-dir" "tmp") "console-control-panel" (list "tmp") "viewer-etl" (list "imaging-etl-dir") }}
+{{- range $c, $vols := (.Values.WorkVolumes | default dict).volumes }}
+  {{- if not (hasKey $workVolumes $c) }}
+    {{- fail (printf "ERROR: WorkVolumes.volumes.%s is not a valid component (valid components: %s)." $c (join ", " (keys $workVolumes | sortAlpha))) }}
+  {{- end }}
+  {{- range $n, $_ := $vols }}
+    {{- if not (has $n (index $workVolumes $c)) }}
+      {{- fail (printf "ERROR: WorkVolumes.volumes.%s.%s is not a valid volume (valid volumes: %s)." $c $n (join ", " (index $workVolumes $c))) }}
+    {{- end }}
+  {{- end }}
+{{- end }}

@@ -368,9 +368,25 @@ ReadOnlyRootFilesystem: false
 #           DiskClassName StorageClass, content reset at each pod start as with emptyDir; they count in the storage
 #           quota instead of the ephemeral-storage one, and the StorageClass must support dynamic provisioning)
 #     size: size of each ephemeral volume (optional, default 10Gi, only used with type: ephemeral)
+#     storageClassName: StorageClass of the ephemeral volumes (optional, default DiskClassName, only used with
+#           type: ephemeral)
+#     volumes.<component>.<volume>: type, size and storageClassName of a single volume, overriding the values above
+#           (volumes: console-analysis-node: carl-dir (/home/carl), tmp / console-control-panel: tmp /
+#            viewer-etl: imaging-etl-dir)
+#   Example: only /home/carl of console-analysis-node on a block StorageClass, the other volumes stay emptyDir:
+#     WorkVolumes:
+#       type: emptyDir
+#       volumes:
+#         console-analysis-node:
+#           carl-dir:
+#             type: ephemeral
+#             size: 20Gi
+#             storageClassName: ibmc-vpc-block-10iops-tier
 WorkVolumes:
   type: emptyDir
   size: 10Gi
+  storageClassName: ""
+  volumes: {}
 
 #
 # OPTIONAL - Pod priority (spec.priorityClassName of the pods: Deployments, StatefulSets, Jobs)
