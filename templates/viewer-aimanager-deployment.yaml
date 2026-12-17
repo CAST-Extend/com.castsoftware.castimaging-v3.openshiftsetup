@@ -187,6 +187,9 @@ spec:
               mountPath: /tmp
             - name: run
               mountPath: /var/run
+            # Agents service (LangGraph in-memory runtime): state written in .langgraph_api under its working directory
+            - name: agents-state
+              mountPath: /opt/imaging/agents/.langgraph_api
 {{- end }}
 {{- if .Values.ServiceAccountName }}
       serviceAccountName: {{ .Values.ServiceAccountName }}
@@ -205,6 +208,8 @@ spec:
         - name: tmp
           emptyDir: {}
         - name: run
+          emptyDir: {}
+        - name: agents-state
           emptyDir: {}
 {{- end }}
 {{- end }}
