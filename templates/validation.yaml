@@ -1,0 +1,167 @@
+{{- /*
+  Checks the consistency of the values. Renders nothing.
+*/ -}}
+
+{{/* CastStorageService.enable or CustomPostgres.enable, not both */}}
+{{- if and .Values.CastStorageService.enable .Values.CustomPostgres.enable }}
+  {{- fail "ERROR: CastStorageService.enable and CustomPostgres.enable cannot both be set to true." }}
+{{- end }}
+
+{{/* CustomPostgres.adminlogin is required by the custom-postgres-init-job */}}
+{{- if and .Values.CustomPostgres.enable (not .Values.CustomPostgres.adminlogin) }}
+  {{- fail "ERROR: CustomPostgres.adminlogin must be set when CustomPostgres.enable is true." }}
+{{- end }}
+
+{{/* DB_USER, DB_DATABASE, KEYCLOAK_DB, KEYCLOAK_SCHEMA (and CustomPostgres.admindb): valid lowercase PostgreSQL identifiers */}}
+{{- $dbNames := dict "DB_USER" .Values.DB_USER "DB_DATABASE" .Values.DB_DATABASE "KEYCLOAK_DB" .Values.KEYCLOAK_DB "KEYCLOAK_SCHEMA" .Values.KEYCLOAK_SCHEMA }}
+{{- if .Values.CustomPostgres.enable }}{{ $_ := set $dbNames "CustomPostgres.admindb" (.Values.CustomPostgres.admindb | default "postgres") }}{{ end }}
+{{- range $k, $v := $dbNames }}
+  {{- if not (and (kindIs "string" $v) (regexMatch "^[a-z_][a-z0-9_]{0,62}$" $v)) }}
+    {{- fail (printf "ERROR: %s %q is not a valid name: lowercase letters, digits and \"_\" only, starting with a letter or \"_\", 63 characters max." $k (toString $v)) }}
+  {{- end }}
+{{- end }}
+
+{{/* AnalysisNodeApplicationConfig must not override properties already set by the chart through
+     the analysis-node environment: SPRING_APPLICATION_JSON would silently win over them.
+     Keys are compared the way Spring binds them: case-insensitive, ignoring "-" and "_",
+     nested or dotted (e.g. jobs.threadPoolSize, jobs.thread-pool-size, "jobs.threadPoolSize"). */}}
+{{- with .Values.AnalysisNodeApplicationConfig }}
+{{- $reserved := dict
+    "jobs.threadpoolsize" "use MaxParallelAnalysisPerNode instead (also used by the analysis-node autoscaler)"
+    "backup.aipcore.upgrade.enabled" "use ConsoleEnableBackup instead"
+    "spring.datasource.hikari.maximumpoolsize" "set by the chart (SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE), it cannot be changed"
+    "spring.datasource.hikari.minimumidle" "set by the chart (SPRING_DATASOURCE_HIKARI_MINIMUM_IDLE), it cannot be changed"
+    "database.server.maximumpoolsize" "derived from SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE set by the chart, it cannot be changed"
+    "database.server.minimumidle" "derived from SPRING_DATASOURCE_HIKARI_MINIMUM_IDLE set by the chart, it cannot be changed" }}
+{{- range splitList "\n" (include "imaging.flattenKeys" (list "" .)) }}
+{{- $canonical := . | lower | replace "-" "" | replace "_" "" }}
+{{- if hasKey $reserved $canonical }}
+  {{- fail (printf "ERROR: AnalysisNodeApplicationConfig cannot set %q: %s." . (get $reserved $canonical)) }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{/* A property must not be set both in ANALYSISNODE (as an environment variable) and in
+     AnalysisNodeApplicationConfig: SPRING_APPLICATION_JSON would silently win over the variable.
+     Variable names are converted the way Spring binds them (lowercase, "_" -> "."), dashes are
+     ignored on both sides (MEASURE_TASK_TIMEOUT = measure.task.timeout, CHUNKED_UPLOAD_STALEACTIVITYTIMEOUTSECONDS
+     = chunked.upload.stale-activity-timeout-seconds). A variable that sets an element or a sub-property of a
+     configured property (FOO_BAR_0_ vs foo.bar) is also rejected. */}}
+{{- if and .Values.AnalysisNodeApplicationConfig .Values.ANALYSISNODE }}
+{{- $envProps := dict }}
+{{- range $name, $value := .Values.ANALYSISNODE }}
+{{- $prop := printf "%v" $name | lower | replace "-" "" | replace "_" "." | trimSuffix "." }}
+{{- $envProps = set $envProps $prop (printf "%v" $name) }}
+{{- end }}
+{{- range splitList "\n" (include "imaging.flattenKeys" (list "" .Values.AnalysisNodeApplicationConfig)) }}
+{{- if . }}
+{{- $prop := . | lower | replace "-" "" | replace "_" "" }}
+{{- $key := . }}
+{{- range $envProp, $envName := $envProps }}
+{{- if or (eq $prop $envProp) (hasPrefix (printf "%s." $prop) $envProp) (hasPrefix (printf "%s." $envProp) $prop) }}
+  {{- fail (printf "ERROR: %q is set both in AnalysisNodeApplicationConfig and in ANALYSISNODE (%s): keep only one (AnalysisNodeApplicationConfig would take precedence)." $key $envName) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{/* componentPriorityClassName keys must be valid components */}}
+{{- $components := list "console-analysis-node" "console-analysis-node-autoscaler" "console-authentication-service" "console-control-panel" "console-dashboards" "console-gateway-service" "console-postgres" "console-service" "console-sso-service" "extendproxy" "mcp-server" "mcp-server-gatekeeper" "viewer-aimanager" "viewer-api" "viewer-etl" "viewer-neo4j" "viewer-server" }}
+{{- range $k, $_ := .Values.componentPriorityClassName }}
+  {{- if not (has $k $components) }}
+    {{- fail (printf "ERROR: componentPriorityClassName.%s is not a valid component (valid components: %s)." $k (join ", " $components)) }}
+  {{- end }}
+{{- end }}
+
+{{/* CustomPostgres.ssl: SSL with server certificate verification towards the external server */}}
+{{- $pgSsl := .Values.CustomPostgres.ssl | default dict }}
+{{- if $pgSsl.enable }}
+  {{- if not .Values.CustomPostgres.enable }}
+    {{- fail "ERROR: CustomPostgres.ssl.enable requires CustomPostgres.enable: true (the embedded PostgreSQL uses CastStorageService.ssl)." }}
+  {{- end }}
+  {{- if not (has ($pgSsl.sslmode | default "verify-full") (list "verify-full" "verify-ca")) }}
+    {{- fail (printf "ERROR: CustomPostgres.ssl.sslmode %q is not valid (verify-full or verify-ca)." $pgSsl.sslmode) }}
+  {{- end }}
+  {{- $sources := 0 }}
+  {{- range (list $pgSsl.caSecret $pgSsl.caCertificate $pgSsl.caVolume) }}{{ if . }}{{ $sources = add1 $sources }}{{ end }}{{ end }}
+  {{- if ne (int $sources) 1 }}
+    {{- fail "ERROR: CustomPostgres.ssl requires exactly one source of the CA chain: caSecret, caCertificate or caVolume." }}
+  {{- end }}
+  {{- if and $pgSsl.caVolume (not (.Values.ExtensionHooks | default dict).enable) }}
+    {{- fail "ERROR: CustomPostgres.ssl.caVolume requires ExtensionHooks.enable: true (the volume is added with componentExtras.<component>.extraVolumes)." }}
+  {{- end }}
+  {{- if ne (toString .Values.CustomPostgres.host) (lower (toString .Values.CustomPostgres.host)) }}
+    {{- fail "ERROR: CustomPostgres.host must be lowercase when CustomPostgres.ssl.enable is true (it names the section of sslconfig.ini)." }}
+  {{- end }}
+{{- end }}
+
+{{/* componentExtras, extraObjects and Routes.termination / targetPort / destinationCACertificate /
+     extendProxyTermination / extendProxyTargetPort / extendProxyDestinationCACertificate require
+     ExtensionHooks.enable (fail instead of silently ignoring them) */}}
+{{- if not (.Values.ExtensionHooks | default dict).enable }}
+  {{- $r := .Values.Routes }}
+  {{- if or .Values.componentExtras .Values.extraObjects $r.targetPort $r.destinationCACertificate (ne ($r.termination | default "edge") "edge") $r.extendProxyTargetPort $r.extendProxyDestinationCACertificate (ne ($r.extendProxyTermination | default "edge") "edge") }}
+    {{- fail "ERROR: componentExtras, extraObjects, Routes.termination / extendProxyTermination (other than edge), Routes.targetPort / extendProxyTargetPort and Routes.destinationCACertificate / extendProxyDestinationCACertificate require ExtensionHooks.enable: true." }}
+  {{- end }}
+{{- end }}
+
+{{/* componentExtras: supported components and fields */}}
+{{- $extrasComponents := list "console-gateway-service" "console-control-panel" "console-authentication-service" "console-service" "console-sso-service" "console-dashboards" "console-analysis-node" "viewer-server" "viewer-api" "viewer-etl" "viewer-aimanager" "viewer-neo4j" "mcp-server" "mcp-server-gatekeeper" "extendproxy" "keycloak-init" "custom-postgres-init" }}
+{{- $extrasFields := list "extraInitContainers" "extraContainers" "extraVolumes" "extraVolumeMounts" "extraEnv" "extraServicePorts" "serviceAccountName" "hostAliases" "probes" }}
+{{- range $c, $fields := .Values.componentExtras }}
+  {{- if not (has $c $extrasComponents) }}
+    {{- fail (printf "ERROR: componentExtras.%s is not supported (supported components: %s)." $c (join ", " $extrasComponents)) }}
+  {{- end }}
+  {{- range $f, $_ := $fields }}
+    {{- if not (has $f $extrasFields) }}
+      {{- fail (printf "ERROR: componentExtras.%s.%s is not a valid field (valid fields: %s)." $c $f (join ", " $extrasFields)) }}
+    {{- end }}
+  {{- end }}
+  {{- with $fields.probes }}
+    {{- if has $c (list "keycloak-init" "custom-postgres-init") }}
+      {{- fail (printf "ERROR: componentExtras.%s.probes is not supported (Job)." $c) }}
+    {{- end }}
+    {{- if not (kindIs "map" .) }}
+      {{- fail (printf "ERROR: componentExtras.%s.probes must be a map (startupProbe, livenessProbe, readinessProbe)." $c) }}
+    {{- end }}
+    {{- range $k, $_ := . }}
+      {{- if not (has $k (list "startupProbe" "livenessProbe" "readinessProbe")) }}
+        {{- fail (printf "ERROR: componentExtras.%s.probes.%s is not valid (startupProbe, livenessProbe, readinessProbe)." $c $k) }}
+      {{- end }}
+    {{- end }}
+  {{- end }}
+{{- end }}
+
+{{/* Routes.termination */}}
+{{- $termination := .Values.Routes.termination | default "edge" }}
+{{- if not (has $termination (list "edge" "passthrough" "reencrypt")) }}
+  {{- fail (printf "ERROR: Routes.termination %q is not valid (edge, passthrough or reencrypt)." $termination) }}
+{{- end }}
+{{- if and .Values.Routes.enable .Values.Routes.tls (eq $termination "passthrough") }}
+  {{- if .Values.ContextUrl.enable }}
+    {{- fail "ERROR: Routes.termination passthrough is not compatible with ContextUrl (the router cannot route on a path)." }}
+  {{- end }}
+  {{- /* ExtendProxy on the FrontEndHost hostname: no extendproxy Route, /extendproxy is routed by the pod of
+         console-gateway-service (e.g. its TLS sidecar), see templates/routes.yaml */}}
+{{- end }}
+{{- $extTermination := .Values.Routes.extendProxyTermination | default "edge" }}
+{{- if not (has $extTermination (list "edge" "passthrough" "reencrypt")) }}
+  {{- fail (printf "ERROR: Routes.extendProxyTermination %q is not valid (edge, passthrough or reencrypt)." $extTermination) }}
+{{- end }}
+{{- if and .Values.Routes.enable .Values.Routes.tls .Values.ExtendProxy.enable (eq $extTermination "passthrough") (ne $termination "passthrough") (eq .Values.ExtendProxy.exthostname (urlParse .Values.FrontEndHost).hostname) }}
+  {{- fail "ERROR: Routes.extendProxyTermination passthrough on the FrontEndHost hostname requires Routes.termination passthrough (the router cannot route /extendproxy on a path of a passthrough host)." }}
+{{- end }}
+
+{{/* WorkVolumes.volumes.<component>.<volume> must name an existing work volume */}}
+{{- $workVolumes := dict "console-analysis-node" (list "carl-dir" "tmp") "console-control-panel" (list "tmp") "viewer-etl" (list "imaging-etl-dir") }}
+{{- range $c, $vols := (.Values.WorkVolumes | default dict).volumes }}
+  {{- if not (hasKey $workVolumes $c) }}
+    {{- fail (printf "ERROR: WorkVolumes.volumes.%s is not a valid component (valid components: %s)." $c (join ", " (keys $workVolumes | sortAlpha))) }}
+  {{- end }}
+  {{- range $n, $_ := $vols }}
+    {{- if not (has $n (index $workVolumes $c)) }}
+      {{- fail (printf "ERROR: WorkVolumes.volumes.%s.%s is not a valid volume (valid volumes: %s)." $c $n (join ", " (index $workVolumes $c))) }}
+    {{- end }}
+  {{- end }}
+{{- end }}

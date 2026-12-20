@@ -24,6 +24,7 @@ spec:
     - port: 8888
       targetPort: 8888
       name: upgrade
+{{- include "imaging.extra" (dict "ctx" $ "component" "viewer-neo4j" "field" "extraServicePorts" "indent" 4) }}
   selector:
     imaging.service: viewer-neo4j
 ---
@@ -58,7 +59,12 @@ spec:
         imaging.group: viewer
         imaging.service: viewer-neo4j
     spec:
+      # Time given to Neo4j to checkpoint its stores when it stops (scale down, upgrade, in-cluster
+      # backup): a large store can take minutes. Killed before the end, it recovers from its
+      # transaction logs at the next start, which takes longer
+      terminationGracePeriodSeconds: {{ .Values.Neo4jTerminationGracePeriodSeconds | default 300 }}
 {{- include "imaging.podSecurityContext" (dict "ctx" $ "component" "viewer-neo4j" "indent" 6) }}
+{{- include "imaging.priorityClassName" (dict "ctx" $ "component" "viewer-neo4j" "indent" 6) }}
 {{- if .Values.EnforceNodeAffinity }}
       nodeSelector:
         {{- toYaml .Values.nodeSelector | nindent 8 }}
@@ -79,12 +85,18 @@ spec:
 {{- if .Values.EnforceBalancedAffinity }}
       affinity:
         podAntiAffinity:
+    {{- if .Values.BalancedAffinity.EnforceNeo4jIsolation }}
+          requiredDuringSchedulingIgnoredDuringExecution:
+            {{- toYaml .Values.labelSelectorAppcastimaging | nindent 12 }}
+    {{- else }}
           requiredDuringSchedulingIgnoredDuringExecution:
             {{- toYaml .Values.labelSelectorServiceAnalysisNode | nindent 12 }}
           preferredDuringSchedulingIgnoredDuringExecution:
             {{- toYaml .Values.podAffinityGroupConsole | nindent 12 }}
+    {{- end }}
 {{- end }}
-      initContainers:      
+      initContainers:
+{{- include "imaging.extra" (dict "ctx" $ "component" "viewer-neo4j" "field" "extraInitContainers" "indent" 8) }}
         - name: init-folders
           image: "{{.Values.ViewerNeo4jImage.name}}:{{.Values.ViewerNeo4jImage.tag}}"
 {{- include "imaging.containerSecurityContext" (dict "ctx" $ "component" "viewer-neo4j" "indent" 10) }}
@@ -109,6 +121,24 @@ spec:
             - name: neo4jdata
               mountPath: /neo4j-volume
               subPathExpr: neo4jdata
+{{- if .Values.ReadOnlyRootFilesystem }}
+        # Read-only root filesystem: copy /var (written at startup) to a writable emptyDir
+        - name: init-var-folders
+          image: "{{ .Values.ViewerNeo4jImage.name }}:{{ .Values.ViewerNeo4jImage.tag }}"
+          imagePullPolicy: "{{ .Values.ViewerNeo4jImage.pullPolicy }}"
+          command:
+          - /bin/bash
+          - -c
+          - |
+            rm -rf /neo4j-var-volume/* || true
+            cd /var && find . -mindepth 1 -maxdepth 1 ! -name empty -exec cp -a {} /neo4j-var-volume/ \; 2>/dev/null || true
+          volumeMounts:
+            - name: neo4j-var-dir
+              mountPath: /neo4j-var-volume
+{{- include "imaging.containerSecurityContext" (dict "ctx" $ "component" "viewer-neo4j" "indent" 10) }}
+          resources:
+            {{- toYaml .Values.InitContainerResources | nindent 12 }}
+{{- end }}
       containers:
         - name: viewer-neo4j
           image: "{{.Values.ViewerNeo4jImage.name}}:{{.Values.ViewerNeo4jImage.tag}}"
@@ -149,6 +179,10 @@ spec:
             - name: APP_CONTEXT
               value: {{ .Values.ContextUrl.appcontext }}
 {{- end }}
+{{- include "imaging.extra" (dict "ctx" $ "component" "viewer-neo4j" "field" "extraEnv" "indent" 12) }}
+{{- if include "imaging.probes.override" (dict "ctx" $ "component" "viewer-neo4j") }}
+{{- include "imaging.probes" (dict "ctx" $ "component" "viewer-neo4j" "indent" 10) }}
+{{- else }}
           startupProbe:
             httpGet:
               path: /
@@ -158,6 +192,7 @@ spec:
             periodSeconds: 15
             timeoutSeconds: 30
             failureThreshold: 60
+{{- end }}
           ports:
             - containerPort: 7474
               name: browser
@@ -170,6 +205,12 @@ spec:
           resources:
             {{- toYaml .Values.ViewerNeo4jResources | nindent 12 }}
           volumeMounts:
+{{- if .Values.ReadOnlyRootFilesystem }}
+            - name: neo4j-var-dir
+              mountPath: /var
+            - name: tmp
+              mountPath: /tmp
+{{- end }}
             - name: neo4jdata
               mountPath: /var/lib/neo4j/logs
               subPath: logs
@@ -179,13 +220,25 @@ spec:
             - name: neo4jdata
               mountPath: /var/lib/neo4j/config/csv/archive
               subPath: csvarchive
-{{- if .Values.ServiceAccountName }}
-      serviceAccountName: {{ .Values.ServiceAccountName }}
-{{- end }}
-{{- if .Values.UseImagePullSecrets }}              
+{{- include "imaging.extra" (dict "ctx" $ "component" "viewer-neo4j" "field" "extraVolumeMounts" "indent" 12) }}
+{{- include "imaging.extra" (dict "ctx" $ "component" "viewer-neo4j" "field" "extraContainers" "indent" 8) }}
+{{- include "imaging.serviceAccountName" (dict "ctx" $ "component" "viewer-neo4j" "indent" 6) }}
+{{- include "imaging.hostAliases" (dict "ctx" $ "component" "viewer-neo4j" "indent" 6) }}
+{{- if .Values.UseImagePullSecrets }}
       imagePullSecrets:
         - name: imagepull-sec
-{{- end }}        
+{{- end }}
+{{- $neo4jExtraVolumes := include "imaging.extra" (dict "ctx" $ "component" "viewer-neo4j" "field" "extraVolumes" "indent" 8) }}
+{{- if or .Values.ReadOnlyRootFilesystem $neo4jExtraVolumes }}
+      volumes:
+{{- end }}
+{{- if .Values.ReadOnlyRootFilesystem }}
+        - name: neo4j-var-dir
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+{{- end }}
+{{- $neo4jExtraVolumes }}
   volumeClaimTemplates:
     - metadata:
         {{- include "imaging.volumeClaimTemplateMetadata" (dict "ctx" $ "apiVersion" "apps/v1" "statefulset" "viewer-neo4j-core" "claim" "neo4jdata" "component" "viewer-neo4j" "indent" 8) }}

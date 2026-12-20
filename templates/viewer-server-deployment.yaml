@@ -18,6 +18,7 @@ spec:
     - name: login
       port: 9000
       targetPort: 9000
+{{- include "imaging.extra" (dict "ctx" $ "component" "viewer-server" "field" "extraServicePorts" "indent" 4) }}
   selector:
     imaging.service: viewer-server
 ---
@@ -52,6 +53,7 @@ spec:
         imaging.service: viewer-server
     spec:
 {{- include "imaging.podSecurityContext" (dict "ctx" $ "component" "viewer-server" "indent" 6) }}
+{{- include "imaging.priorityClassName" (dict "ctx" $ "component" "viewer-server" "indent" 6) }}
 {{- if .Values.EnforceNodeAffinity }}
       nodeSelector:
         {{- toYaml .Values.nodeSelector | nindent 8 }}
@@ -75,8 +77,12 @@ spec:
         podAntiAffinity:
           preferredDuringSchedulingIgnoredDuringExecution:
             {{- toYaml .Values.podAffinityGroupConsole | nindent 12 }}
+        podAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            {{- toYaml .Values.podAffinityGroupViewer | nindent 12 }}
 {{- end }}
-      initContainers:      
+      initContainers:
+{{- include "imaging.extra" (dict "ctx" $ "component" "viewer-server" "field" "extraInitContainers" "indent" 8) }}
 
         - name: init-folders
           image: "{{.Values.ViewerServiceImage.name}}:{{.Values.ViewerServiceImage.tag}}"
@@ -92,13 +98,21 @@ spec:
             cp -r /opt/imaging/imaging-service/* /server-volume/ || true
             cp -r /opt/imaging/config/* /server-config-volume/ || true
             cp -r /etc/nginx/* /nginx-volume/ || true
+{{- if .Values.ReadOnlyRootFilesystem }}
+            rm -rf /web-volume/*
+            cp -r /opt/imaging/web/* /web-volume/ || true
+{{- end }}
           volumeMounts:
             - name: server-data
-              mountPath: /server-volume 
+              mountPath: /server-volume
             - name: server-config
-              mountPath: /server-config-volume     
+              mountPath: /server-config-volume
             - name: nginx
-              mountPath: /nginx-volume  
+              mountPath: /nginx-volume
+{{- if .Values.ReadOnlyRootFilesystem }}
+            - name: web
+              mountPath: /web-volume
+{{- end }}
         - name: neo4j-and-control-panel-healthcheck
           image: {{ .Values.InitUtilImage.name }}:{{ .Values.InitUtilImage.tag }}
 {{- include "imaging.containerSecurityContext" (dict "ctx" $ "component" "viewer-server" "indent" 10) }}
@@ -174,6 +188,11 @@ spec:
             echo "-------------------------------------------------"
 {{- end }}
             echo "Done."
+{{- if .Values.ReadOnlyRootFilesystem }}
+          volumeMounts:
+            - name: migration-tmp
+              mountPath: /tmp
+{{- end }}
           resources:
             {{- toYaml .Values.InitContainerResources | nindent 12 }}
       containers:
@@ -214,11 +233,15 @@ spec:
             - name: APP_CONTEXT
               value: {{ .Values.ContextUrl.appcontext }}
 {{- end }}
+{{- include "imaging.extra" (dict "ctx" $ "component" "viewer-server" "field" "extraEnv" "indent" 12) }}
           ports:
             - containerPort: 8080
               protocol: TCP
             - containerPort: 9000
               protocol: TCP
+{{- if include "imaging.probes.override" (dict "ctx" $ "component" "viewer-server") }}
+{{- include "imaging.probes" (dict "ctx" $ "component" "viewer-server" "indent" 10) }}
+{{- else }}
           startupProbe:
             httpGet:
               path: /healthcheck
@@ -235,6 +258,7 @@ spec:
             timeoutSeconds: 10
             failureThreshold: 10
             successThreshold: 1
+{{- end }}
           resources:
             {{- toYaml .Values.ViewerServerServiceResources | nindent 12 }}
           volumeMounts:
@@ -255,9 +279,18 @@ spec:
             - name: servernginxconf
               mountPath: /opt/imaging/config/nginx/conf/nginx.conf
               subPath: nginx.conf
-{{- if .Values.ServiceAccountName }}
-      serviceAccountName: {{ .Values.ServiceAccountName }}
+{{- if .Values.ReadOnlyRootFilesystem }}
+            - name: web
+              mountPath: /opt/imaging/web
+            - name: tmp
+              mountPath: /tmp
+            - name: var-tmp
+              mountPath: /var/tmp
 {{- end }}
+{{- include "imaging.extra" (dict "ctx" $ "component" "viewer-server" "field" "extraVolumeMounts" "indent" 12) }}
+{{- include "imaging.extra" (dict "ctx" $ "component" "viewer-server" "field" "extraContainers" "indent" 8) }}
+{{- include "imaging.serviceAccountName" (dict "ctx" $ "component" "viewer-server" "indent" 6) }}
+{{- include "imaging.hostAliases" (dict "ctx" $ "component" "viewer-server" "indent" 6) }}
 {{- if .Values.UseImagePullSecrets }}               
       imagePullSecrets:
         - name: imagepull-sec
@@ -284,4 +317,15 @@ spec:
           emptyDir: {}
         - name: nginx-run
           emptyDir: {}
+{{- if .Values.ReadOnlyRootFilesystem }}
+        - name: web
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+        - name: var-tmp
+          emptyDir: {}
+        - name: migration-tmp
+          emptyDir: {}
+{{- end }}
+{{- include "imaging.extra" (dict "ctx" $ "component" "viewer-server" "field" "extraVolumes" "indent" 8) }}
 {{- end }}

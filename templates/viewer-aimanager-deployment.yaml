@@ -21,6 +21,7 @@ spec:
   - name: agents
     port: 8030
     targetPort: 8030
+{{- include "imaging.extra" (dict "ctx" $ "component" "viewer-aimanager" "field" "extraServicePorts" "indent" 2) }}
   selector:
     imaging.service: viewer-aimanager
 ---
@@ -55,6 +56,7 @@ spec:
         imaging.service: viewer-aimanager
     spec:
 {{- include "imaging.podSecurityContext" (dict "ctx" $ "component" "viewer-aimanager" "indent" 6) }}
+{{- include "imaging.priorityClassName" (dict "ctx" $ "component" "viewer-aimanager" "indent" 6) }}
 {{- if .Values.EnforceNodeAffinity }}
       nodeSelector:
         {{- toYaml .Values.nodeSelector | nindent 8 }}
@@ -78,8 +80,12 @@ spec:
         podAntiAffinity:
           preferredDuringSchedulingIgnoredDuringExecution:
             {{- toYaml .Values.podAffinityGroupConsole | nindent 12 }}
+        podAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            {{- toYaml .Values.podAffinityGroupViewer | nindent 12 }}
 {{- end }}
       initContainers:
+{{- include "imaging.extra" (dict "ctx" $ "component" "viewer-aimanager" "field" "extraInitContainers" "indent" 8) }}
         - name: neo4j-and-control-panel-healthcheck
           image: {{ .Values.InitUtilImage.name }}:{{ .Values.InitUtilImage.tag }}
 {{- include "imaging.containerSecurityContext" (dict "ctx" $ "component" "viewer-aimanager" "indent" 10) }}
@@ -98,6 +104,11 @@ spec:
               sleep 2
             done
             echo "viewer-neo4j is up!"
+{{- if .Values.ReadOnlyRootFilesystem }}
+          volumeMounts:
+            - name: open-ai-dir
+              mountPath: /opt/imaging/open_ai-manager
+{{- end }}
         - name: init-folders
           image: "{{.Values.ViewerAiManagerImage.name}}:{{.Values.ViewerAiManagerImage.tag}}"
 {{- include "imaging.containerSecurityContext" (dict "ctx" $ "component" "viewer-aimanager" "indent" 10) }}
@@ -142,6 +153,8 @@ spec:
             - name: APP_CONTEXT
               value: {{ .Values.ContextUrl.appcontext }}
 {{- end }}
+{{- include "imaging.pgSsl.env" (dict "ctx" $ "ini" false "libpq" true "indent" 12) }}
+{{- include "imaging.extra" (dict "ctx" $ "component" "viewer-aimanager" "field" "extraEnv" "indent" 12) }}
           image: "{{ .Values.ViewerAiManagerImage.name }}:{{ .Values.ViewerAiManagerImage.tag}}"
 {{- include "imaging.containerSecurityContext" (dict "ctx" $ "component" "viewer-aimanager" "indent" 10) }}
           imagePullPolicy: "{{ .Values.ViewerAiManagerImage.pullPolicy }}"
@@ -154,6 +167,9 @@ spec:
               protocol: TCP
             - containerPort: 8030
               protocol: TCP
+{{- if include "imaging.probes.override" (dict "ctx" $ "component" "viewer-aimanager") }}
+{{- include "imaging.probes" (dict "ctx" $ "component" "viewer-aimanager" "indent" 10) }}
+{{- else }}
           startupProbe:
             tcpSocket:
               port: 8082
@@ -168,6 +184,7 @@ spec:
             timeoutSeconds: 10
             failureThreshold: 30
             successThreshold: 1
+{{- end }}
           resources:
             {{- toYaml .Values.ViewerAiManagerResources | nindent 12 }}
           volumeMounts:
@@ -176,9 +193,20 @@ spec:
             - name: logdir
               mountPath: /opt/imaging/open_ai-manager/logs
               readOnly: false
-{{- if .Values.ServiceAccountName }}
-      serviceAccountName: {{ .Values.ServiceAccountName }}
+{{- if .Values.ReadOnlyRootFilesystem }}
+            - name: tmp
+              mountPath: /tmp
+            - name: run
+              mountPath: /var/run
+            # Agents service (LangGraph in-memory runtime): state written in .langgraph_api under its working directory
+            - name: agents-state
+              mountPath: /opt/imaging/agents/.langgraph_api
 {{- end }}
+{{- include "imaging.pgSsl.volumeMounts" (dict "ctx" $ "ini" false "indent" 12) }}
+{{- include "imaging.extra" (dict "ctx" $ "component" "viewer-aimanager" "field" "extraVolumeMounts" "indent" 12) }}
+{{- include "imaging.extra" (dict "ctx" $ "component" "viewer-aimanager" "field" "extraContainers" "indent" 8) }}
+{{- include "imaging.serviceAccountName" (dict "ctx" $ "component" "viewer-aimanager" "indent" 6) }}
+{{- include "imaging.hostAliases" (dict "ctx" $ "component" "viewer-aimanager" "indent" 6) }}
 {{- if .Values.UseImagePullSecrets }}               
       imagePullSecrets:
         - name: imagepull-sec
@@ -189,4 +217,14 @@ spec:
             claimName: pvc-imagingviewer-v3-aimanager-logs
         - name: open-ai-dir
           emptyDir: {}
+{{- if .Values.ReadOnlyRootFilesystem }}
+        - name: tmp
+          emptyDir: {}
+        - name: run
+          emptyDir: {}
+        - name: agents-state
+          emptyDir: {}
+{{- end }}
+{{- include "imaging.pgSsl.volumes" (dict "ctx" $ "ini" false "indent" 8) }}
+{{- include "imaging.extra" (dict "ctx" $ "component" "viewer-aimanager" "field" "extraVolumes" "indent" 8) }}
 {{- end }}

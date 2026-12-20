@@ -15,6 +15,7 @@ spec:
   - name: http
     port: 8070
     targetPort: 8070
+{{- include "imaging.extra" (dict "ctx" $ "component" "viewer-api" "field" "extraServicePorts" "indent" 2) }}
   selector:
     imaging.service: viewer-api
 ---
@@ -49,6 +50,7 @@ spec:
         imaging.service: viewer-api
     spec:
 {{- include "imaging.podSecurityContext" (dict "ctx" $ "component" "viewer-api" "indent" 6) }}
+{{- include "imaging.priorityClassName" (dict "ctx" $ "component" "viewer-api" "indent" 6) }}
 {{- if .Values.EnforceNodeAffinity }}
       nodeSelector:
         {{- toYaml .Values.nodeSelector | nindent 8 }}
@@ -72,8 +74,12 @@ spec:
         podAntiAffinity:
           preferredDuringSchedulingIgnoredDuringExecution:
             {{- toYaml .Values.podAffinityGroupConsole | nindent 12 }}
+        podAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            {{- toYaml .Values.podAffinityGroupViewer | nindent 12 }}
 {{- end }}
       initContainers:
+{{- include "imaging.extra" (dict "ctx" $ "component" "viewer-api" "field" "extraInitContainers" "indent" 8) }}
         - name: neo4j-and-control-panel-healthcheck
           image: {{ .Values.InitUtilImage.name }}:{{ .Values.InitUtilImage.tag }}
 {{- include "imaging.containerSecurityContext" (dict "ctx" $ "component" "viewer-api" "indent" 10) }}
@@ -154,6 +160,7 @@ spec:
             - name: APP_CONTEXT
               value: {{ .Values.ContextUrl.appcontext }}
 {{- end }}
+{{- include "imaging.extra" (dict "ctx" $ "component" "viewer-api" "field" "extraEnv" "indent" 12) }}
           image: "{{ .Values.ViewerApiImage.name }}:{{ .Values.ViewerApiImage.tag }}"
 {{- include "imaging.containerSecurityContext" (dict "ctx" $ "component" "viewer-api" "indent" 10) }}
           imagePullPolicy: "{{ .Values.ViewerApiImage.pullPolicy }}"
@@ -162,6 +169,9 @@ spec:
           ports:
             - containerPort: 8070
               protocol: TCP
+{{- if include "imaging.probes.override" (dict "ctx" $ "component" "viewer-api") }}
+{{- include "imaging.probes" (dict "ctx" $ "component" "viewer-api" "indent" 10) }}
+{{- else }}
           startupProbe:
             tcpSocket:
               port: 8070
@@ -176,6 +186,7 @@ spec:
             timeoutSeconds: 10
             failureThreshold: 30
             successThreshold: 1
+{{- end }}
           resources:
             {{- toYaml .Values.ViewerApiResources | nindent 12 }}
           volumeMounts:
@@ -184,15 +195,29 @@ spec:
               readOnly: false
             - name: api-config-dir
               mountPath: /opt/imaging/imaging-api/config
+{{- if .Values.ReadOnlyRootFilesystem }}
+            - name: tmp
+              mountPath: /tmp
+            - name: run
+              mountPath: /var/run
+{{- end }}
+{{- include "imaging.extra" (dict "ctx" $ "component" "viewer-api" "field" "extraVolumeMounts" "indent" 12) }}
+{{- include "imaging.extra" (dict "ctx" $ "component" "viewer-api" "field" "extraContainers" "indent" 8) }}
       volumes:
         - name: logdir
           persistentVolumeClaim:
             claimName: pvc-imagingviewer-v3-api-logs
         - name: api-config-dir
           emptyDir: {}
-{{- if .Values.ServiceAccountName }}
-      serviceAccountName: {{ .Values.ServiceAccountName }}
+{{- if .Values.ReadOnlyRootFilesystem }}
+        - name: tmp
+          emptyDir: {}
+        - name: run
+          emptyDir: {}
 {{- end }}
+{{- include "imaging.extra" (dict "ctx" $ "component" "viewer-api" "field" "extraVolumes" "indent" 8) }}
+{{- include "imaging.serviceAccountName" (dict "ctx" $ "component" "viewer-api" "indent" 6) }}
+{{- include "imaging.hostAliases" (dict "ctx" $ "component" "viewer-api" "indent" 6) }}
 {{- if .Values.UseImagePullSecrets }}              
       imagePullSecrets:
         - name: imagepull-sec

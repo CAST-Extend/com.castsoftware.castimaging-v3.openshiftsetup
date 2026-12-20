@@ -22,6 +22,7 @@ spec:
 {{- if .Values.ExtendProxy.port }}
       nodePort: {{ .Values.ExtendProxy.port }}
 {{- end }}
+{{- include "imaging.extra" (dict "ctx" $ "component" "extendproxy" "field" "extraServicePorts" "indent" 4) }}
   selector:
     console.service: extendproxy
   {{- if .Values.CreateLoadBalancer }}
@@ -63,6 +64,7 @@ spec:
         console.service: extendproxy
     spec:
 {{- include "imaging.podSecurityContext" (dict "ctx" $ "component" "extendproxy" "indent" 6) }}
+{{- include "imaging.priorityClassName" (dict "ctx" $ "component" "extendproxy" "indent" 6) }}
   {{- if .Values.EnforceNodeAffinity }}
       nodeSelector:
         {{- toYaml .Values.nodeSelector | nindent 8 }}
@@ -83,10 +85,17 @@ spec:
   {{- end }}
   {{- if .Values.EnforceBalancedAffinity }}
       affinity:
+        podAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            {{- toYaml .Values.podAffinityGroupConsole | nindent 12 }}
         podAntiAffinity:
           preferredDuringSchedulingIgnoredDuringExecution:
             {{- toYaml .Values.podAffinityGroupViewer | nindent 12 }}
   {{- end }}
+{{- with include "imaging.extra" (dict "ctx" $ "component" "extendproxy" "field" "extraInitContainers" "indent" 8) }}
+      initContainers:
+{{- . }}
+{{- end }}
       containers:
         - env:
 {{- range $key, $value := .Values.EXTENDPROXY }}
@@ -100,13 +109,21 @@ spec:
             - name: ext_public_url
               value: "https://extend.castsoftware.com"
             - name: public_url
+  {{- if and .Values.Routes.enable (eq .Values.ExtendProxy.exthostname (urlParse .Values.FrontEndHost).hostname) }}
+              value: "https://{{ .Values.ExtendProxy.exthostname }}/extendproxy"
+  {{- else }}
               value: "https://{{ .Values.ExtendProxy.exthostname }}"
+  {{- end }}
             - name: platform
               value: "linux_x64"
+{{- include "imaging.extra" (dict "ctx" $ "component" "extendproxy" "field" "extraEnv" "indent" 12) }}
           image: "{{ .Values.ExtendProxyImage.name }}:{{ .Values.ExtendProxyImage.tag}}"
 {{- include "imaging.containerSecurityContext" (dict "ctx" $ "component" "extendproxy" "indent" 10) }}
           imagePullPolicy: "{{ .Values.ExtendProxyImage.pullPolicy }}"
           name: extendproxy
+{{- if include "imaging.probes.override" (dict "ctx" $ "component" "extendproxy") }}
+{{- include "imaging.probes" (dict "ctx" $ "component" "extendproxy" "indent" 10) }}
+{{- end }}
           ports:
             - containerPort: 8085
               protocol: TCP 
@@ -115,10 +132,17 @@ spec:
           volumeMounts:
             - name: extendproxy
               mountPath: /opt/cast_extend_proxy/data
-      restartPolicy: Always
-  {{- if .Values.ServiceAccountName }}
-      serviceAccountName: {{ .Values.ServiceAccountName }}
+  {{- if .Values.ReadOnlyRootFilesystem }}
+            - name: tmp
+              mountPath: /tmp
+            - name: run
+              mountPath: /var/run
   {{- end }}
+{{- include "imaging.extra" (dict "ctx" $ "component" "extendproxy" "field" "extraVolumeMounts" "indent" 12) }}
+{{- include "imaging.extra" (dict "ctx" $ "component" "extendproxy" "field" "extraContainers" "indent" 8) }}
+      restartPolicy: Always
+{{- include "imaging.serviceAccountName" (dict "ctx" $ "component" "extendproxy" "indent" 6) }}
+{{- include "imaging.hostAliases" (dict "ctx" $ "component" "extendproxy" "indent" 6) }}
   {{- if .Values.UseImagePullSecrets }}       
       imagePullSecrets:
         - name: imagepull-sec   
@@ -127,4 +151,11 @@ spec:
         - name: extendproxy
           persistentVolumeClaim:
             claimName: pvc-extendproxy-data
+  {{- if .Values.ReadOnlyRootFilesystem }}
+        - name: tmp
+          emptyDir: {}
+        - name: run
+          emptyDir: {}
+  {{- end }}
+{{- include "imaging.extra" (dict "ctx" $ "component" "extendproxy" "field" "extraVolumes" "indent" 8) }}
 {{- end }}

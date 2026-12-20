@@ -21,6 +21,7 @@ spec:
 {{- if .Values.gatewayNodePort }}
       nodePort: {{ .Values.gatewayNodePort }}
 {{- end }}
+{{- include "imaging.extra" (dict "ctx" $ "component" "console-gateway-service" "field" "extraServicePorts" "indent" 4) }}
   selector:
     console.service: console-gateway-service
 {{- if .Values.CreateLoadBalancer }}
@@ -81,12 +82,17 @@ spec:
 {{- end }}
 {{- if .Values.EnforceBalancedAffinity }}
       affinity:
+        podAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            {{- toYaml .Values.podAffinityGroupConsole | nindent 12 }}
         podAntiAffinity:
           preferredDuringSchedulingIgnoredDuringExecution:
             {{- toYaml .Values.podAffinityGroupViewer | nindent 12 }}
 {{- end }}
 {{- include "imaging.podSecurityContext" (dict "ctx" $ "component" "console-gateway-service" "restricted" true "indent" 6) }}
+{{- include "imaging.priorityClassName" (dict "ctx" $ "component" "console-gateway-service" "indent" 6) }}
       initContainers:
+{{- include "imaging.extra" (dict "ctx" $ "component" "console-gateway-service" "field" "extraInitContainers" "indent" 6) }}
       - name: console-control-panel-healthcheck
         image: {{ .Values.InitUtilImage.name }}:{{ .Values.InitUtilImage.tag }}
         imagePullPolicy: "{{ .Values.InitUtilImage.pullPolicy }}"
@@ -130,10 +136,14 @@ spec:
 {{- end }}
             - name: LOGS_FOLDER
               value: /opt/cast/imaging-services/logs/gateway
+{{- include "imaging.extra" (dict "ctx" $ "component" "console-gateway-service" "field" "extraEnv" "indent" 12) }}
           image: "{{ .Values.ConsoleGatewayServiceImage.name }}:{{ .Values.ConsoleGatewayServiceImage.tag}}"
 {{- include "imaging.containerSecurityContext" (dict "ctx" $ "component" "console-gateway-service" "indent" 10) }}
           imagePullPolicy: "{{ .Values.ConsoleGatewayServiceImage.pullPolicy }}"
           name: console-gateway-service
+{{- if include "imaging.probes.override" (dict "ctx" $ "component" "console-gateway-service") }}
+{{- include "imaging.probes" (dict "ctx" $ "component" "console-gateway-service" "indent" 10) }}
+{{- else }}
           startupProbe:
             httpGet:
               path: /actuator/health
@@ -152,6 +162,7 @@ spec:
             timeoutSeconds: 10
             failureThreshold: 20
             successThreshold: 1
+{{- end }}
           ports:
             - containerPort: 8090
               protocol: TCP
@@ -160,14 +171,28 @@ spec:
           volumeMounts:
             - mountPath: /opt/cast/imaging-services/logs/gateway
               name: gatewayservice-logs
+{{- if .Values.ReadOnlyRootFilesystem }}
+            - name: tmp
+              mountPath: /tmp
+            - name: run
+              mountPath: /var/run
+{{- end }}
+{{- include "imaging.extra" (dict "ctx" $ "component" "console-gateway-service" "field" "extraVolumeMounts" "indent" 12) }}
+{{- include "imaging.extra" (dict "ctx" $ "component" "console-gateway-service" "field" "extraContainers" "indent" 8) }}
       restartPolicy: Always
       volumes:
         - name: gatewayservice-logs
           persistentVolumeClaim:
             claimName: pvc-gatewayservice-logs
-{{- if .Values.ServiceAccountName }}
-      serviceAccountName: {{ .Values.ServiceAccountName }}
+{{- if .Values.ReadOnlyRootFilesystem }}
+        - name: tmp
+          emptyDir: {}
+        - name: run
+          emptyDir: {}
 {{- end }}
+{{- include "imaging.extra" (dict "ctx" $ "component" "console-gateway-service" "field" "extraVolumes" "indent" 8) }}
+{{- include "imaging.serviceAccountName" (dict "ctx" $ "component" "console-gateway-service" "indent" 6) }}
+{{- include "imaging.hostAliases" (dict "ctx" $ "component" "console-gateway-service" "indent" 6) }}
 {{- if .Values.UseImagePullSecrets }}       
       imagePullSecrets:
         - name: imagepull-sec 

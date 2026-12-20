@@ -1,0 +1,11 @@
+{{- /* Extra Kubernetes objects (value: extraObjects), rendered with tpl. Only when ExtensionHooks.enable is true. */ -}}
+{{- if (.Values.ExtensionHooks | default dict).enable }}
+{{- range .Values.extraObjects }}
+---
+{{- if kindIs "string" . }}
+{{ tpl . $ }}
+{{- else }}
+{{ tpl (toYaml .) $ }}
+{{- end }}
+{{- end }}
+{{- end }}

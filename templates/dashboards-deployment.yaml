@@ -14,6 +14,7 @@ spec:
     - name: "8097"
       port: 8097
       targetPort: 8097
+{{- include "imaging.extra" (dict "ctx" $ "component" "console-dashboards" "field" "extraServicePorts" "indent" 4) }}
   selector:
     imaging.service: console-dashboards
 ---  
@@ -41,6 +42,9 @@ spec:
       annotations:
         {{- include "imaging.metadata" (dict "ctx" $ "kind" "deployment" "component" "console-dashboards" "field" "annotations" "indent" 8) }}
         sidecar.istio.io/inject: "false"
+{{- if .Values.DashboardsCustomConfig.enable }}
+        checksum/dashboards-config: {{ include (print $.Template.BasePath "/dashboards-configmap.yaml") . | sha256sum }}
+{{- end }}
       labels:
         {{- include "imaging.metadata" (dict "ctx" $ "kind" "deployment" "component" "console-dashboards" "field" "labels" "indent" 8) }}
         console.network/aip-network: "true"
@@ -49,6 +53,7 @@ spec:
         imaging.service: console-dashboards
     spec:
 {{- include "imaging.podSecurityContext" (dict "ctx" $ "component" "console-dashboards" "indent" 6) }}
+{{- include "imaging.priorityClassName" (dict "ctx" $ "component" "console-dashboards" "indent" 6) }}
 {{- if .Values.EnforceNodeAffinity }}
       nodeSelector:
         {{- toYaml .Values.nodeSelector | nindent 8 }}
@@ -69,11 +74,15 @@ spec:
 {{- end }}
 {{- if .Values.EnforceBalancedAffinity }}
       affinity:
+        podAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            {{- toYaml .Values.podAffinityGroupConsole | nindent 12 }}
         podAntiAffinity:
           preferredDuringSchedulingIgnoredDuringExecution:
             {{- toYaml .Values.podAffinityGroupViewer | nindent 12 }}
 {{- end }}
-      initContainers: 
+      initContainers:
+{{- include "imaging.extra" (dict "ctx" $ "component" "console-dashboards" "field" "extraInitContainers" "indent" 8) }}
         - name: console-control-panel-and-authentication-service-healthcheck
           image: {{ .Values.InitUtilImage.name }}:{{ .Values.InitUtilImage.tag }}
 {{- include "imaging.containerSecurityContext" (dict "ctx" $ "component" "console-dashboards" "indent" 10) }}
@@ -82,12 +91,6 @@ spec:
           - /bin/sh
           - -c
           - |
-{{- if .Values.EnablePostgresSSL }}
-            echo "Copy postgres SSL files."
-            cp /tmp/certs/* /etc/ssl/certs-postgres
-            chmod 0600 /etc/ssl/certs-postgres/client-key.pem
-            ls -l /etc/ssl/certs-postgres
-{{- end }}
             until curl -s --fail --max-time 5 http://console-control-panel:8098/actuator/health | grep -q '"status":"UP"'; do
               echo "Waiting for console-control-panel to be healthy..."
               sleep 2
@@ -103,14 +106,6 @@ spec:
               sleep 2
             done                          
             echo "console-gateway-service is healthy!"
-{{- if .Values.EnablePostgresSSL }}
-          volumeMounts:
-            - name: ssl-certs
-              mountPath: /tmp/certs
-              readOnly: true
-            - name: postgres-ssl-files
-              mountPath: /etc/ssl/certs-postgres
-{{- end }}
       containers:
         - env:
 {{- range $key, $value := .Values.DASHBOARDS }}
@@ -141,14 +136,15 @@ spec:
             - name: JAVA_TOOL_OPTIONS
               value: "{{ .Values.DashboardsJavaToolOptions }}"
 {{- end }}
-{{- if .Values.EnablePostgresSSL }}
-            - name: CASTCONNECTIONEXTRAPARAMETERS
-              value: /etc/ssl/certs-postgres/sslconfig.ini
-{{- end }}
+{{- include "imaging.pgSsl.env" (dict "ctx" $ "ini" true "libpq" false "indent" 12) }}
+{{- include "imaging.extra" (dict "ctx" $ "component" "console-dashboards" "field" "extraEnv" "indent" 12) }}
           image: "{{ .Values.ConsoleIntegratedDashboardsImage.name }}:{{ .Values.ConsoleIntegratedDashboardsImage.tag}}"
 {{- include "imaging.containerSecurityContext" (dict "ctx" $ "component" "console-dashboards" "indent" 10) }}
           imagePullPolicy: "{{ .Values.ConsoleIntegratedDashboardsImage.pullPolicy }}"
           name: dashboards
+{{- if include "imaging.probes.override" (dict "ctx" $ "component" "console-dashboards") }}
+{{- include "imaging.probes" (dict "ctx" $ "component" "console-dashboards" "indent" 10) }}
+{{- end }}
           ports:
             - containerPort: 8097
               protocol: TCP
@@ -157,15 +153,26 @@ spec:
           volumeMounts:
             - mountPath: /opt/cast/imaging-dashboards/logs
               name: dashboards-logs
-{{- if .Values.EnablePostgresSSL }}
-            - name: postgres-ssl-files
-              mountPath: /etc/ssl/certs-postgres
+{{- if .Values.DashboardsCustomConfig.enable }}
+{{- range $key, $f := (include "imaging.dashboardsConfigFiles" . | fromYaml) }}
+            - name: dashboards-config
+              mountPath: {{ $f.mount }}
+              subPath: {{ $key }}
               readOnly: true
 {{- end }}
-      restartPolicy: Always
-{{- if .Values.ServiceAccountName }}
-      serviceAccountName: {{ .Values.ServiceAccountName }}
 {{- end }}
+{{- if .Values.ReadOnlyRootFilesystem }}
+            - name: tmp
+              mountPath: /tmp
+            - name: run
+              mountPath: /var/run
+{{- end }}
+{{- include "imaging.pgSsl.volumeMounts" (dict "ctx" $ "ini" true "indent" 12) }}
+{{- include "imaging.extra" (dict "ctx" $ "component" "console-dashboards" "field" "extraVolumeMounts" "indent" 12) }}
+{{- include "imaging.extra" (dict "ctx" $ "component" "console-dashboards" "field" "extraContainers" "indent" 8) }}
+      restartPolicy: Always
+{{- include "imaging.serviceAccountName" (dict "ctx" $ "component" "console-dashboards" "indent" 6) }}
+{{- include "imaging.hostAliases" (dict "ctx" $ "component" "console-dashboards" "indent" 6) }}
 {{- if .Values.UseImagePullSecrets }}       
       imagePullSecrets:
         - name: imagepull-sec  
@@ -174,11 +181,16 @@ spec:
         - name: dashboards-logs
           persistentVolumeClaim:
             claimName: pvc-dashboards-logs
-{{- if .Values.EnablePostgresSSL }}
-        - name: ssl-certs
-          secret:
-            secretName: ssl-certs
-            defaultMode: 0644
-        - name: postgres-ssl-files
+{{- if .Values.DashboardsCustomConfig.enable }}
+        - name: dashboards-config
+          configMap:
+            name: console-dashboards-config
+{{- end }}
+{{- if .Values.ReadOnlyRootFilesystem }}
+        - name: tmp
+          emptyDir: {}
+        - name: run
           emptyDir: {}
 {{- end }}
+{{- include "imaging.pgSsl.volumes" (dict "ctx" $ "ini" true "indent" 8) }}
+{{- include "imaging.extra" (dict "ctx" $ "component" "console-dashboards" "field" "extraVolumes" "indent" 8) }}

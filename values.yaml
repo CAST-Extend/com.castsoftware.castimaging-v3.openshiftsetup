@@ -2,7 +2,7 @@
 # This is a YAML-formatted file.
 # Declare variables to be passed into your templates.
 
-version: 3.6.9
+version: 3.6.10
 
 ####################################################################################
 #
@@ -27,11 +27,35 @@ Routes:
   enable: false
   tls: false   # If enabled, prepare certificates and add this to "helm install" command:
 #                --set-file tls.certificate=path-to-certificate-files/fullchain.pem --set-file tls.key=path-to-certificate-files/privkey.pem
+  # The parameters below require ExtensionHooks.enable: true (otherwise: edge, port 8090 / 8085).
+  # TLS termination of the main Route (when tls: true):
+  #   edge (default): TLS terminated by the OpenShift router (tls.certificate / tls.key), HTTP to the pod
+  #   reencrypt: TLS terminated by the router (tls.certificate / tls.key) and re-encrypted to the pod, which must serve
+  #              TLS on targetPort (e.g. a TLS sidecar, see componentExtras); destinationCACertificate: CA of the pod
+  #              certificate (PEM, optional when the service CA is used)
+  #   passthrough: TLS terminated in the pod (e.g. a TLS sidecar, see componentExtras), no certificate on the Route.
+  #              Not compatible with ContextUrl. With ExtendProxy served on the FrontEndHost hostname, no extendproxy
+  #              Route is created: the pod of console-gateway-service must serve /extendproxy/ (TLS sidecar).
+  termination: edge
+  # Port of console-gateway-service targeted by the main Route (Service port name or number, default 8090).
+  # With reencrypt / passthrough: the TLS port of the sidecar, added with componentExtras.console-gateway-service.extraServicePorts
+  targetPort: ""
+  destinationCACertificate: ""
+  # Same for the extendproxy Route (ExtendProxy.enable; default: edge, port 8085). passthrough on the FrontEndHost
+  # hostname requires termination: passthrough (then no extendproxy Route, see above).
+  extendProxyTermination: edge
+  extendProxyTargetPort: ""
+  extendProxyDestinationCACertificate: ""
 #
 # LoadBalancer creation (for console-gateway, extendproxy, mcp-server):
 CreateLoadBalancer: false
 #
 # OPTIONAL - ExtendProxy
+#   exthostname: hostname (no scheme, no port) used to reach extendproxy from a client workstation (bundle uploads).
+#     - Same value as the FrontEndHost hostname: extendproxy is served on https://<FrontEndHost hostname>/extendproxy
+#       (no additional hostname/DNS/certificate needed).
+#     - Different value: extendproxy is served on its own hostname: https://<exthostname>/
+#   Imaging itself always reaches extendproxy internally (http://extendproxy:8085), whatever the option.
 ExtendProxy:
   enable: false
   exthostname: myextendhost.com
@@ -51,6 +75,13 @@ Viewer:
 #   and the Structural, Semantic search and Text2Cypher MCP servers behind it.
 #   Settings (which MCP servers run, tool surface profiles, log level...) are set in the MCPSERVER section below.
 McpServer:
+  enable: false
+#
+# OPTIONAL - Gatekeeper MCP Server
+#   enable: set to true to deploy mcp-server-gatekeeper (port 8283, registered in the Control Panel as
+#   GatekeeperMCPServer): exposes the CAST Dashboard compliance data to AI agents through MCP.
+#   Independent of Viewer.enable and McpServer.enable. Settings are set in the MCPSERVERGATEKEEPER section below.
+McpServerGatekeeper:
   enable: false
 #
 # Context URL
@@ -83,38 +114,78 @@ CastStorageService:
 CustomPostgres:
   enable: false     # Existing external server will be used
   host: mypostgreshostname
-  adminlogin: postgres     # Store password in PostgresDbPassword variable
+  adminlogin: postgres     # Admin user used by the init Job to create the DB_USER user, the
+                           #   DB_DATABASE / KEYCLOAK_DB databases and the KEYCLOAK_SCHEMA schema
+                           #   (needs CREATEROLE and CREATEDB). Store its password in PostgresDbPassword variable
+  admindb: postgres        # Existing database the init Job connects to with adminlogin. Default: postgres.
+                           #   Set it when "postgres" does not exist or is not accessible to adminlogin
+                           #   (e.g. managed services: "ibmclouddb" on IBM Cloud Databases).
   port: 2285
+  # SSL with verification of the server certificate (sslmode verify-full / verify-ca) for all the components
+  # connecting to the external server. New installations only (the connection settings are stored in the
+  # database at the first start). The CA chain (PEM: root + intermediate CAs) is mounted in /etc/ssl/postgres of
+  # the pods; give exactly one source:
+  #   caSecret:      existing Secret (created by hand, or synchronized from Vault by an operator)
+  #   caCertificate: PEM content (the chart creates the Secret postgres-ssl-ca)
+  #   caVolume:      name of a pod volume already holding the chain (e.g. in-memory emptyDir filled by a Vault init
+  #                  container), added with componentExtras.<component>.extraVolumes / extraInitContainers
+  #                  (ExtensionHooks.enable) in console-control-panel, console-service, console-analysis-node,
+  #                  console-dashboards, console-sso-service, viewer-etl, viewer-aimanager and custom-postgres-init
+  # host must be lowercase and match the server certificate (verify-full).
+  ssl:
+    enable: false
+    sslmode: verify-full   # verify-full (chain + host name) or verify-ca (chain only)
+    caSecret: ""
+    caCertificate: ""
+    caVolume: ""
+    caFile: ca.crt         # file name of the chain in the Secret / volume
+#
+# Database user / database / schema names (embedded and external postgres, same variables as the docker-compose installation)
+#   DB_USER:         Postgres user used by all Imaging components to connect, Keycloak (console-sso-service) included.
+#                    Created by the init Job if it does not exist. Its password is OperatorDbPassword (operator-db-password key).
+#   DB_DATABASE:     Imaging database (control-panel, auth-service, analysis data)
+#   KEYCLOAK_DB:     Keycloak (console-sso-service) database. Can be the same as DB_DATABASE.
+#   KEYCLOAK_SCHEMA: Keycloak schema in KEYCLOAK_DB
+#   The init Job creates the databases and the schema when they do not exist.
+#   Lowercase letters, digits and "_" only, starting with a letter or "_" (max 63 characters).
+#   WARNING: changing these values after the initial deployment is not supported (no data migration).
+#   Example with an external server where the "postgres" database cannot be used (e.g. IBM Cloud Databases),
+#   with Imaging and Keycloak in a single database, as with the docker-compose installation:
+#     DB_DATABASE: imaging
+#     KEYCLOAK_DB: imaging
+#     KEYCLOAK_SCHEMA: keycloak
+DB_USER: operator
+DB_DATABASE: postgres
+KEYCLOAK_DB: keycloak
+KEYCLOAK_SCHEMA: public
 
 #
 # Secrets - 2 options:
 # 1) You can provide the name of an existing Kubernetes Secret containing the required passwords:
 existingSecret: ""
-#    If provided, all password variables below will be ignored (PostgresDbPassword, OperatorDbPassword, OperatorDbPasswordCrypted2, KeycloakDbPassword, Neo4jPassword, KeycloakAdminPassword, SPRING_MAIL_PASSWORD)
+#    If provided, all password variables below will be ignored (PostgresDbPassword, OperatorDbPassword, OperatorDbPasswordCrypted2, Neo4jPassword, KeycloakAdminPassword, SPRING_MAIL_PASSWORD)
 #    WARNING: If you use an external secret, it MUST contain the exact following keys:
 #    - postgres-db-password
 #    - operator-db-password
 #    - operator-db-password-crypted2
-#    - keycloak-db-password
 #    - keycloak-admin-password
 #    - neo4j-password
 #    - smtp-password (OPTIONAL)
 # 2) If existingSecret is left empty, the Helm chart will create a default secret named "imaging-pwd-sec" using the encoded variable values
-#    (PostgresDbPassword, OperatorDbPassword, KeycloakDbPassword, Neo4jPassword, KeycloakAdminPassword, SPRING_MAIL_PASSWORD) provided below
+#    (PostgresDbPassword, OperatorDbPassword, Neo4jPassword, KeycloakAdminPassword, SPRING_MAIL_PASSWORD) provided below
 #
 # SQL Database passwords:
 #   Updating any password after deployment requires:
 #      1) Ensuring Imaging is up and running
-#      2) manually updating the password in postgres first (eg. ALTER USER operator WITH PASSWORD 'newpassword' )
-#      3) for the "operator" user only: updating the password in Console "Global configuration" / "CSS and Measurement settings" section
+#      2) manually updating the password in postgres first (eg. ALTER USER operator WITH PASSWORD 'newpassword' , "operator" being the DB_USER value)
+#      3) for the DB_USER user only: updating the password in Console "Global configuration" / "CSS and Measurement settings" section
 #      4) updating the password here in values.yaml with encoding
 #      5) running helm upgrade
 #   Encoding command for Linux: echo -n "mypassword" | base64
 #     for Windows (PowerShell): [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("mypassword"))
 PostgresDbPassword: cG9zdGdyZXM=    # This is the password for the "postgres" user in the embedded postgres database (if CastStorageService.enable=true) 
                                     #                   or for the "CustomPostgres.adminlogin" user in the external postgres (if CustomPostgres.enable=true)
-OperatorDbPassword: Q2FzdEFJUA==
-KeycloakDbPassword: a2V5Y2xvYWs=
+OperatorDbPassword: Q2FzdEFJUA==   # Password of the DB_USER user
 # CAST Operator password also has to be encrypted using cast-imaging-encryption-tool.jar GUI tool
 #   available in Linux installer https://extend.castsoftware.com/timeline#/extension?id=com.castsoftware.imaging.all.docker&version=3.6.5-funcrel
 OperatorDbPasswordCrypted2: CRYPTED2:90B1A6EC1618661401B724DB5AC34595
@@ -163,6 +234,13 @@ MCPSERVER:                                    # MCP Server >= 3.1 settings (same
   TELEMETRY_PUSH_ENABLED: true
   TELEMETRY_PUSH_INTERVAL_MINUTES: 120
   LOG_LEVEL: INFO                             # INFO or DEBUG only (any other value stops the container)
+MCPSERVERGATEKEEPER:                          # MCP Gatekeeper settings (same names as in the docker config/app.config file)
+  DEBUG_MODE: false                           # Detailed logs (tool calls, API calls and responses)
+  TELEMETRY_ENABLED: true
+  TELEMETRY_PUSH_ENABLED: true
+  TELEMETRY_PUSH_INTERVAL_MINUTES: 120
+  HTTP_TIMEOUT_TOTAL: 120                     # Max duration (s) of a Dashboard API call (image default: 30)
+  CACHE_TTL_SECONDS: 300                      # Cache duration (s) of applications/snapshots data (image default: 60)
 CONTROLPANEL:
   IMAGING_DOMAIN_SYNCHRO_ENABLED: false
 ANALYSISNODE:
@@ -190,6 +268,22 @@ MaxParallelAnalysisPerNode: 2
 ConsoleEnableBackup: true
 
 #
+# Overrides of the analysis-node configuration (/home/carl/data_aip_node_v3/application.yml).
+# Properties set here use the same tree as application.yml,
+# are passed to the node through SPRING_APPLICATION_JSON, and take precedence over both files
+# and over the configuration served by console-control-panel.
+# Properties already set by the chart are rejected (helm fails): jobs.threadPoolSize (use
+# MaxParallelAnalysisPerNode), backup.aipcore.upgrade.enabled (use ConsoleEnableBackup),
+# spring.datasource.hikari.maximum-pool-size / minimum-idle, database.server.maximumPoolSize / minimumIdle.
+# A property must not also be set as an environment variable in ANALYSISNODE (e.g. MEASURE_TASK_TIMEOUT
+# and measure.task.timeout): helm fails, as the value set here would silently win over the variable.
+AnalysisNodeApplicationConfig: {}
+#  logging:
+#    level:
+#      com:
+#        castsoftware: DEBUG
+
+#
 # SMTP settings (optional):
 # Encode SMTP password:
 #       on Linux: echo -n "mypassword" | base64
@@ -207,6 +301,14 @@ SMTP:
 #
 # Miscellaneous
 DASHBOARD_STANDALONE_ENABLED: false
+
+#
+# OPTIONAL - Custom Dashboards configuration files (tiles: hd/app.json, hd/cmp.json, hd/app-ISO.json,
+# hd/cmp-ISO.json, ed/ed.json, sd/ed.json, ...)
+# Edit the file(s) in files/dashboards-config/, then set enable: true.
+# See files/dashboards-config/README.md
+DashboardsCustomConfig:
+  enable: false
 
 #
 # OPTIONAL - Access Private Repo with Secret
@@ -314,6 +416,118 @@ componentMetadata: {}
 podSecurityContext: {}
 containerSecurityContext: {}
 componentSecurityContext: {}
+#
+# OPTIONAL - Read-only root filesystem
+#   Set to true when a security policy (SCC, Gatekeeper / Kyverno...) requires readOnlyRootFilesystem: true.
+#   All the containers and init containers then get readOnlyRootFilesystem: true, and the directories written by
+#   the applications (/tmp, /var/run, application folders...) are replaced by emptyDir volumes (filled by an
+#   "init-folders" init container when the image content is needed: console-sso-service, console-analysis-node,
+#   viewer-server, viewer-neo4j). The paths are the same as with RestrictedSecurityMode in the Kubernetes chart.
+#   It can be disabled for a given component with componentSecurityContext.<component>.container.readOnlyRootFilesystem: false
+#   (the emptyDir volumes are kept).
+#   Changing this value restarts the pods, and re-runs the init Jobs.
+ReadOnlyRootFilesystem: false
+#
+# OPTIONAL - Writable work volumes:
+#     console-analysis-node /home/carl (analysis engine and node installed at startup: ~2G before any analysis, then
+#                                       caches such as the PHP analyzer one) and /tmp (application backups)
+#                           (only when ReadOnlyRootFilesystem is true)
+#     console-control-panel /tmp (chunked upload of the imported applications: up to the size of the import file)
+#                           (only when ReadOnlyRootFilesystem is true)
+#     viewer-etl            /opt/imaging/imaging-etl (application files + upload/, where the applications uploaded to
+#                           the Viewer are decompressed: several times the size of the uploaded zip)
+#                           (always, whatever ReadOnlyRootFilesystem; logs and upload/archive stay on their PVCs)
+#   With emptyDir volumes, they count in the pod ephemeral-storage limit/quota (eviction "Pod ephemeral local storage
+#   usage exceeds the total limit of containers" when it is too low).
+#     type: emptyDir (default) or ephemeral (generic ephemeral volumes: PVCs created and deleted with the pod on the
+#           DiskClassName StorageClass, content reset at each pod start as with emptyDir; they count in the storage
+#           quota instead of the ephemeral-storage one, and the StorageClass must support dynamic provisioning)
+#     size: size of each ephemeral volume (optional, default 10Gi, only used with type: ephemeral)
+#     storageClassName: StorageClass of the ephemeral volumes (optional, default DiskClassName, only used with
+#           type: ephemeral)
+#     volumes.<component>.<volume>: type, size and storageClassName of a single volume, overriding the values above
+#           (volumes: console-analysis-node: carl-dir (/home/carl), tmp / console-control-panel: tmp /
+#            viewer-etl: imaging-etl-dir)
+#   Example: only /home/carl of console-analysis-node on a block StorageClass, the other volumes stay emptyDir:
+#     WorkVolumes:
+#       type: emptyDir
+#       volumes:
+#         console-analysis-node:
+#           carl-dir:
+#             type: ephemeral
+#             size: 20Gi
+#             storageClassName: ibmc-vpc-block-10iops-tier
+WorkVolumes:
+  type: emptyDir
+  size: 10Gi
+  storageClassName: ""
+  volumes: {}
+
+#
+# OPTIONAL - Pod priority (spec.priorityClassName of the pods: Deployments, StatefulSets, Jobs)
+#   The PriorityClass must already exist in the cluster (cluster-scoped resource, not created by the chart).
+#     priorityClassName: priority class of all the pods (empty = no priorityClassName, cluster default)
+#     componentPriorityClassName.<component>: priority class of the pods of a component, overrides priorityClassName
+#        (components: see componentMetadata above)
+#   Example:
+#     priorityClassName: castimaging-normal
+#     componentPriorityClassName:
+#       console-postgres: castimaging-high
+#       viewer-neo4j: castimaging-high
+priorityClassName: ""
+componentPriorityClassName: {}
+
+#
+# OPTIONAL - Extension hooks: enables componentExtras, extraObjects and the Routes termination / targetPort /
+#   destinationCACertificate parameters (main and extendproxy Routes). When false (default), the chart renders
+#   exactly as without these features, and setting any of these parameters makes the deployment fail.
+ExtensionHooks:
+  enable: false
+#
+# OPTIONAL (requires ExtensionHooks.enable: true) - Extra containers, volumes, environment variables, Service ports and
+#   host aliases per component, e.g. to add a TLS sidecar and an init container fetching its certificate (Vault...).
+#   componentExtras.<component> (components: see componentMetadata above):
+#     extraInitContainers: init containers, run BEFORE the init containers of the chart (a native sidecar, with
+#                          restartPolicy: Always, is thus available to the init containers of the chart)
+#     extraContainers: containers added next to the main container (sidecars)
+#     extraVolumes: volumes added to the pod
+#     extraVolumeMounts: volume mounts added to the main container
+#     extraEnv: environment variables added to the main container (name/value or name/valueFrom)
+#     extraServicePorts: ports added to the Service of the component (e.g. the TLS port of a sidecar)
+#     hostAliases: entries added to /etc/hosts of the pods (pod spec hostAliases)
+#     serviceAccountName: ServiceAccount of the pods of the component (overrides ServiceAccountName)
+#     probes: map of startupProbe / livenessProbe / readinessProbe replacing ALL the probes of the main container
+#             (a probe absent from the map is not set), e.g. probes through a TLS sidecar when the application
+#             listens on 127.0.0.1 only: {startupProbe: {httpGet: {path: /actuator/health, port: 8443, scheme: HTTPS}}}.
+#             Not for the Jobs.
+#   The values are rendered with tpl: they may use {{ .Release.Namespace }}, {{ .Values.xxx }}... and {{ .Component }}
+#   (name of the component), so that a block can be shared by several components (YAML anchor).
+#   Supported components: console-gateway-service, console-control-panel, console-authentication-service,
+#     console-service, console-sso-service, console-dashboards, console-analysis-node, viewer-server, viewer-api,
+#     viewer-etl, viewer-aimanager, viewer-neo4j, mcp-server, mcp-server-gatekeeper, extendproxy,
+#     keycloak-init (Job run at install/upgrade: extraInitContainers, extraEnv, extraVolumeMounts, extraVolumes and
+#     hostAliases only; an init container with restartPolicy: Always is a native sidecar, stopped at the end of the Job),
+#     custom-postgres-init (Job initializing the external PostgreSQL server, CustomPostgres.enable: same fields as
+#     keycloak-init; e.g. Vault init container providing the CA chain of CustomPostgres.ssl.caVolume)
+#   Example (TLS sidecar on console-gateway-service, with Routes.termination: passthrough and Routes.targetPort: https):
+#     componentExtras:
+#       console-gateway-service:
+#         extraInitContainers:
+#           - name: tls-proxy
+#             image: registry.access.redhat.com/ubi9/nginx-124
+#             restartPolicy: Always
+#             ports:
+#               - containerPort: 8443
+#         extraServicePorts:
+#           - name: https
+#             port: 8443
+#             targetPort: 8443
+componentExtras: {}
+
+#
+# OPTIONAL (requires ExtensionHooks.enable: true) - Extra Kubernetes objects deployed with the chart (e.g. the ConfigMap of a sidecar), rendered with tpl.
+#   Each item is an object or a string (YAML).
+extraObjects: []
 
 ####################################################################################
 
@@ -332,6 +546,7 @@ size_extendproxy_data: 10Gi                 # Default: 10Gi
 size_neo4jdata: 100Gi                       # Default: 100Gi
 size_mcpserver_logs: 2Gi                    # Default: 2Gi
 size_mcpserver_data: 1Gi                    # Default: 1Gi
+size_mcpservergatekeeper_logs: 2Gi          # Default: 2Gi
 size_consoleservice_logs: 2Gi               # Default: 2Gi
 size_controlpanel_logs: 2Gi                 # Default: 2Gi
 size_gatewayservice_logs: 2Gi               # Default: 2Gi
@@ -343,6 +558,7 @@ size_dashboards_logs: 2Gi                   # Default: 2Gi
 # Viewer ReplicaCount
 #
 ViewerNeo4jReplicaCount: 1
+Neo4jTerminationGracePeriodSeconds: 300      # time given to Neo4j to checkpoint its stores when it stops (default: 300)
 ViewerServerReplicaCount: 1
 ViewerEtlReplicaCount: 1
 ViewerAiManagerReplicaCount: 1
@@ -360,8 +576,10 @@ ControlPaneReplicaCount: 1
 AuthenticationServiceReplicaCount: 1
 DashboardReplicaCount: 1
 ExtendProxyReplicaCount: 1
+McpServerGatekeeperReplicaCount: 1
 CookieAdapterServiceReplicaCount: 2
 AnalysisNodeReplicaCount: 1
+AnalysisNodeTerminationGracePeriodSeconds: 60
 ##########################################################################################
 # Analysis-node autoscaling (IMAGKSL-5864)
 #
@@ -446,31 +664,31 @@ ConsolePostgresImage:
   pullPolicy: IfNotPresent
 ConsoleSSOServiceImage:
   name: castimaging/sso-service
-  tag: "3.6.9"
+  tag: "3.6.10"
   pullPolicy: IfNotPresent
 ConsoleServiceImage:
   name: castimaging/console
-  tag: "3.6.9"
+  tag: "3.6.10"
   pullPolicy: IfNotPresent
 ConsoleGatewayServiceImage:
   name: castimaging/gateway
-  tag: "3.6.9"
+  tag: "3.6.10"
   pullPolicy: IfNotPresent
 ConsoleAnalysisNodeImage:
   name: castimaging/analysis-node
-  tag: "3.6.9_core8.4.13"
+  tag: "3.6.10_core8.4.14"
   pullPolicy: IfNotPresent
 ConsoleControlPaneImage:
   name: castimaging/admin-center
-  tag: "3.6.9"
+  tag: "3.6.10"
   pullPolicy: IfNotPresent
 ConsoleAuthenticationServiceImage:
   name: castimaging/auth-service
-  tag: "3.6.9"
+  tag: "3.6.10"
   pullPolicy: IfNotPresent
 ConsoleIntegratedDashboardsImage:
   name: castimaging/dashboards-v3
-  tag: "3.6.9"
+  tag: "3.6.10"
   pullPolicy: IfNotPresent
   
 #
@@ -478,34 +696,38 @@ ConsoleIntegratedDashboardsImage:
 #
 ViewerNeo4jImage:
   name: castimaging/neo4j
-  tag: "3.6.9"
+  tag: "3.6.10"
   pullPolicy: IfNotPresent
 ViewerServiceImage:
   name: castimaging/viewer
-  tag: "3.6.9"
+  tag: "3.6.10"
   pullPolicy: IfNotPresent
 ViewerEtlImage:
   name: castimaging/etl-service
-  tag: "3.6.9"
+  tag: "3.6.10"
   pullPolicy: IfNotPresent
 ViewerAiManagerImage:
   name: castimaging/ai-service
-  tag: "3.6.9"
+  tag: "3.6.10"
   pullPolicy: IfNotPresent
 ViewerApiImage:
   name: castimaging/imaging-apis
-  tag: "3.6.9"
+  tag: "3.6.10"
   pullPolicy: IfNotPresent
 McpServerImage:
   name: castimaging/imaging-mcp-server
-  tag: "3.1.0"
+  tag: "3.1.1"
+  pullPolicy: IfNotPresent
+McpServerGatekeeperImage:
+  name: castimaging/gatekeeper-mcp-server
+  tag: "3.0.4"
   pullPolicy: IfNotPresent
 #
 # ExtendProxy Image
 #
 ExtendProxyImage:
   name: castimaging/extend-proxy
-  tag: "2.3.5"
+  tag: "2.4.2"
   pullPolicy: IfNotPresent
 
 #
@@ -527,11 +749,11 @@ SSOServiceResources:
     memory: 2G
 ConsoleServiceResources:
   requests:
-    cpu: 0.2
-    memory: 500M
-  limits:
     cpu: 0.5
     memory: 2G
+  limits:
+    cpu: 1
+    memory: 4G
 GatewayServiceResources:
   requests:
     cpu: 0.2
@@ -552,7 +774,7 @@ ControlPanelResources:
     memory: 800M
   limits:
     cpu: 0.5
-    memory: 2G
+    memory: 6G
 AuthenticationServiceResources:
   requests:
     cpu: 0.2
@@ -612,6 +834,13 @@ McpServerResources:
   limits:
     cpu: 2
     memory: 4G
+McpServerGatekeeperResources:
+  requests:
+    cpu: 0.5
+    memory: 1G
+  limits:
+    cpu: 2
+    memory: 8G
 #
 # ExtendProxy resources
 #
@@ -660,9 +889,24 @@ AnalysisNode_shmsize: 1G
 # Important:
 #     - a cluster with a minimum of 2 usable nodes is required
 #     - add another cluster node per additional console-analysisnode you want to deploy
+#     - When "BalancedAffinity.Enforce*Isolation" variables are set to true, additional cluster node will be required
+#       Example 1: EnforceBalancedAffinity: true
+#                  + BalancedAffinity.EnforceNeo4jIsolation: true
+#                  + BalancedAffinity.EnforceAnalysisNodeIsolation: true
+#                  = 3 cluster nodes minimum required
+#       Example 2: EnforceBalancedAffinity: true
+#                  + BalancedAffinity.EnforceNeo4jIsolation: true
+#                  + BalancedAffinity.EnforceAnalysisNodeIsolation: true
+#                  + BalancedAffinity.EnforcePostgresIsolation: true
+#                  + AnalysisNodeReplicaCount: 2
+#                  = 5 cluster nodes minimum required
 ##########################################################################################
-
 EnforceBalancedAffinity: true
+BalancedAffinity:
+  EnforceAnalysisNodeIsolation: false  # true: Each analysis pod will run on a dedicated cluster node
+  EnforceNeo4jIsolation: false         # true: neo4j pod will run on a dedicated cluster node
+  EnforcePostgresIsolation: false      # true: Embedded postgres  will run on a dedicated cluster node
+##########################################################################################
 
 labelSelectorServiceAnalysisNode:
   - labelSelector:
@@ -693,3 +937,23 @@ podAffinityGroupConsole:
           values:
           - console
       topologyKey: kubernetes.io/hostname
+
+podAffinityGroupViewer:
+  - weight: 100
+    podAffinityTerm:
+      labelSelector:
+        matchExpressions:
+        - key: imaging.group
+          operator: In
+          values:
+          - viewer
+      topologyKey: kubernetes.io/hostname
+
+labelSelectorAppcastimaging:
+  - labelSelector:
+      matchExpressions:
+      - key: app
+        operator: In
+        values:
+        - castimaging
+    topologyKey: kubernetes.io/hostname

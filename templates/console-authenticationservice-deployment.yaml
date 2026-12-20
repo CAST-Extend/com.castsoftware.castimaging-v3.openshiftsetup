@@ -17,6 +17,7 @@ spec:
 {{- if .Values.authserviceNodePort }}
       nodePort: {{ .Values.authserviceNodePort }}
 {{- end }}
+{{- include "imaging.extra" (dict "ctx" $ "component" "console-authentication-service" "field" "extraServicePorts" "indent" 4) }}
   selector:
     imaging.service: console-authentication-service
 {{- if .Values.authserviceNodePort }}
@@ -55,6 +56,7 @@ spec:
         imaging.service: console-authentication-service
     spec:
 {{- include "imaging.podSecurityContext" (dict "ctx" $ "component" "console-authentication-service" "indent" 6) }}
+{{- include "imaging.priorityClassName" (dict "ctx" $ "component" "console-authentication-service" "indent" 6) }}
 {{- if .Values.EnforceNodeAffinity }}
       nodeSelector:
         {{- toYaml .Values.nodeSelector | nindent 8 }}
@@ -75,11 +77,15 @@ spec:
 {{- end }}
 {{- if .Values.EnforceBalancedAffinity }}
       affinity:
+        podAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            {{- toYaml .Values.podAffinityGroupConsole | nindent 12 }}
         podAntiAffinity:
           preferredDuringSchedulingIgnoredDuringExecution:
             {{- toYaml .Values.podAffinityGroupViewer | nindent 12 }}
 {{- end }}
       initContainers:
+{{- include "imaging.extra" (dict "ctx" $ "component" "console-authentication-service" "field" "extraInitContainers" "indent" 8) }}
         - name: console-sso-control-panel-healthcheck
           image: {{ .Values.InitUtilImage.name }}:{{ .Values.InitUtilImage.tag }}
 {{- include "imaging.containerSecurityContext" (dict "ctx" $ "component" "console-authentication-service" "indent" 10) }}
@@ -129,9 +135,9 @@ spec:
               value: "2285"
 {{- end }}
             - name: DB_USER
-              value: operator
+              value: {{ .Values.DB_USER | quote }}
             - name: DB_DATABASE
-              value: postgres
+              value: {{ .Values.DB_DATABASE | quote }}
             - name: DB_PASSWORD
               valueFrom:
                 secretKeyRef:
@@ -164,10 +170,14 @@ spec:
 {{- end }}
             - name: LOGS_FOLDER
               value: /opt/cast/imaging-services/logs/auth-service
+{{- include "imaging.extra" (dict "ctx" $ "component" "console-authentication-service" "field" "extraEnv" "indent" 12) }}
           image: "{{ .Values.ConsoleAuthenticationServiceImage.name }}:{{ .Values.ConsoleAuthenticationServiceImage.tag }}"
 {{- include "imaging.containerSecurityContext" (dict "ctx" $ "component" "console-authentication-service" "indent" 10) }}
           imagePullPolicy: "{{ .Values.ConsoleAuthenticationServiceImage.pullPolicy }}"
           name: console-authentication-service
+{{- if include "imaging.probes.override" (dict "ctx" $ "component" "console-authentication-service") }}
+{{- include "imaging.probes" (dict "ctx" $ "component" "console-authentication-service" "indent" 10) }}
+{{- else }}
           startupProbe:
             httpGet:
               path: /actuator/health
@@ -186,6 +196,7 @@ spec:
             timeoutSeconds: 10
             failureThreshold: 20
             successThreshold: 1
+{{- end }}
           ports:
             - containerPort: 8092
               protocol: TCP
@@ -194,14 +205,28 @@ spec:
           volumeMounts:
             - mountPath: /opt/cast/imaging-services/logs/auth-service
               name: authenticationservice-logs
+{{- if .Values.ReadOnlyRootFilesystem }}
+            - name: tmp
+              mountPath: /tmp
+            - name: run
+              mountPath: /var/run
+{{- end }}
+{{- include "imaging.extra" (dict "ctx" $ "component" "console-authentication-service" "field" "extraVolumeMounts" "indent" 12) }}
+{{- include "imaging.extra" (dict "ctx" $ "component" "console-authentication-service" "field" "extraContainers" "indent" 8) }}
       restartPolicy: Always
       volumes:
         - name: authenticationservice-logs
           persistentVolumeClaim:
             claimName: pvc-authenticationservice-logs
-{{- if .Values.ServiceAccountName }}
-      serviceAccountName: {{ .Values.ServiceAccountName }}
+{{- if .Values.ReadOnlyRootFilesystem }}
+        - name: tmp
+          emptyDir: {}
+        - name: run
+          emptyDir: {}
 {{- end }}
+{{- include "imaging.extra" (dict "ctx" $ "component" "console-authentication-service" "field" "extraVolumes" "indent" 8) }}
+{{- include "imaging.serviceAccountName" (dict "ctx" $ "component" "console-authentication-service" "indent" 6) }}
+{{- include "imaging.hostAliases" (dict "ctx" $ "component" "console-authentication-service" "indent" 6) }}
 {{- if .Values.UseImagePullSecrets }}      
       imagePullSecrets:
         - name: imagepull-sec

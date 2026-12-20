@@ -1,0 +1,191 @@
+{{- if .Values.McpServerGatekeeper.enable }}
+{{- $mcpGkEnv := .Values.MCPSERVERGATEKEEPER | default dict }}
+# CAST Gatekeeper MCP Server: exposes the CAST Dashboard compliance data through MCP.
+# Registers in the Control Panel (Eureka) as GatekeeperMCPServer on mcp-server-gatekeeper:8283;
+# the Dashboard API settings are retrieved from the Control Panel configuration.
+kind: Service
+apiVersion: v1
+metadata:
+  {{- include "imaging.metadata" (dict "ctx" $ "kind" "service" "component" "mcp-server-gatekeeper" "field" "annotations" "indent" 2 "block" true) }}
+  name: mcp-server-gatekeeper
+  labels:
+    {{- include "imaging.metadata" (dict "ctx" $ "kind" "service" "component" "mcp-server-gatekeeper" "field" "labels" "indent" 4) }}
+    app: castimaging
+    imaging.group: console
+    imaging.service: mcp-server-gatekeeper
+  namespace: {{ .Release.Namespace }}
+spec:
+  ports:
+  - name: http
+    port: 8283
+    targetPort: 8283
+{{- include "imaging.extra" (dict "ctx" $ "component" "mcp-server-gatekeeper" "field" "extraServicePorts" "indent" 2) }}
+  selector:
+    imaging.service: mcp-server-gatekeeper
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  {{- include "imaging.metadata" (dict "ctx" $ "kind" "deployment" "component" "mcp-server-gatekeeper" "field" "annotations" "indent" 2 "block" true) }}
+  labels:
+    {{- include "imaging.metadata" (dict "ctx" $ "kind" "deployment" "component" "mcp-server-gatekeeper" "field" "labels" "indent" 4) }}
+    app: castimaging
+    imaging.group: console
+    imaging.service: mcp-server-gatekeeper
+    version: {{ .Values.McpServerGatekeeperImage.tag | default .Values.version | quote }}
+  name: mcp-server-gatekeeper
+  namespace: {{ .Release.Namespace }}
+spec:
+  replicas: {{ .Values.McpServerGatekeeperReplicaCount }}
+  selector:
+    matchLabels:
+      imaging.service: mcp-server-gatekeeper
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      annotations:
+        {{- include "imaging.metadata" (dict "ctx" $ "kind" "deployment" "component" "mcp-server-gatekeeper" "field" "annotations" "indent" 8) }}
+        sidecar.istio.io/inject: "false"
+      labels:
+        {{- include "imaging.metadata" (dict "ctx" $ "kind" "deployment" "component" "mcp-server-gatekeeper" "field" "labels" "indent" 8) }}
+        console.network/aip-network: "true"
+        app: castimaging
+        imaging.group: console
+        imaging.service: mcp-server-gatekeeper
+    spec:
+  {{- if .Values.EnforceNodeAffinity }}
+      nodeSelector:
+        {{- toYaml .Values.nodeSelector | nindent 8 }}
+      tolerations:
+        {{- toYaml .Values.tolerations | nindent 8 }}
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            {{- toYaml .Values.nodeSelectorAppcastimaging | nindent 12 }}
+        podAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            {{- toYaml .Values.podAffinityGroupConsole | nindent 12 }}
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            {{- toYaml .Values.labelSelectorGroupViewer | nindent 12 }}
+  {{- end }}
+  {{- if .Values.EnforceBalancedAffinity }}
+      affinity:
+        podAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            {{- toYaml .Values.podAffinityGroupConsole | nindent 12 }}
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            {{- toYaml .Values.podAffinityGroupViewer | nindent 12 }}
+  {{- end }}
+      # No Kubernetes service env vars: the mcp-server Service would inject MCP_SERVER_PORT=tcp://<ip>:8285,
+      # which collides with the MCP_SERVER_PORT setting of the gatekeeper
+      enableServiceLinks: false
+      # UID/GID and fsGroup are assigned by the OpenShift SCC (restricted-v2), not by the chart
+{{- include "imaging.podSecurityContext" (dict "ctx" $ "component" "mcp-server-gatekeeper" "restricted" true "indent" 6) }}
+{{- include "imaging.priorityClassName" (dict "ctx" $ "component" "mcp-server-gatekeeper" "indent" 6) }}
+      initContainers:
+{{- include "imaging.extra" (dict "ctx" $ "component" "mcp-server-gatekeeper" "field" "extraInitContainers" "indent" 8) }}
+        - name: control-panel-healthcheck
+          image: {{ .Values.InitUtilImage.name }}:{{ .Values.InitUtilImage.tag }}
+          imagePullPolicy: "{{ .Values.InitUtilImage.pullPolicy }}"
+          command:
+          - /bin/sh
+          - -c
+          - |
+            until curl -s --fail --max-time 5 http://console-control-panel:8098/actuator/health | grep -q '"status":"UP"'; do
+              echo "Waiting for console-control-panel to be healthy..."
+              sleep 2
+            done
+            echo "console-control-panel is healthy!"
+{{- include "imaging.containerSecurityContext" (dict "ctx" $ "component" "mcp-server-gatekeeper" "restricted" true "indent" 10) }}
+          resources:
+            {{- toYaml .Values.InitContainerResources | nindent 12 }}
+      containers:
+        # Default image command (/app/init.sh): loads /app/server/config/app.config (embedded in the image),
+        # waits for the Control Panel, then starts the server. Environment variables override app.config.
+        - env:
+{{- range $key, $value := $mcpGkEnv }}
+            - name: {{ $key }}
+              value: {{ $value | quote }}
+{{- end }}
+            # Control Panel: configuration (Dashboard API, Keycloak) and service registration
+            - name: HOST_CONTROL_PANEL
+              value: "console-control-panel"
+            - name: PORT_CONTROL_PANEL
+              value: "8098"
+            - name: CONTROL_PANEL_SSL_ENABLED
+              value: "false"
+            - name: HOST_AUTH_SERVICE
+              value: "console-authentication-service"
+            - name: PORT_AUTH_SERVICE
+              value: "8092"
+            - name: SERVICE_NAME
+              value: "GatekeeperMCPServer"
+            - name: SERVICE_HOST
+              value: "mcp-server-gatekeeper"
+            - name: MCP_SERVER_PORT
+              value: "8283"
+            # Logs and telemetry on the logs volume
+            - name: MCP_LOG_FILE
+              value: "/app/logs/mcp_gatekeeper.log"
+            - name: TELEMETRY_LOCAL_FILE
+              value: "/app/logs/telemetry/telemetry.jsonl"
+            - name: HOME                          # the arbitrary UID assigned by the SCC has no home directory
+              value: "/tmp"
+{{- include "imaging.extra" (dict "ctx" $ "component" "mcp-server-gatekeeper" "field" "extraEnv" "indent" 12) }}
+          image: "{{ .Values.McpServerGatekeeperImage.name }}:{{ .Values.McpServerGatekeeperImage.tag }}"
+          imagePullPolicy: "{{ .Values.McpServerGatekeeperImage.pullPolicy }}"
+          name: mcp-server-gatekeeper
+{{- if include "imaging.probes.override" (dict "ctx" $ "component" "mcp-server-gatekeeper") }}
+{{- include "imaging.probes" (dict "ctx" $ "component" "mcp-server-gatekeeper" "indent" 10) }}
+{{- else }}
+          startupProbe:
+            httpGet:
+              path: /mcp/healthcheck
+              port: 8283
+              scheme: HTTP
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            timeoutSeconds: 10
+            failureThreshold: 30
+          livenessProbe:
+            httpGet:
+              path: /mcp/healthcheck
+              port: 8283
+              scheme: HTTP
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 5
+            successThreshold: 1
+{{- end }}
+          ports:
+            - containerPort: 8283
+              protocol: TCP
+{{- include "imaging.containerSecurityContext" (dict "ctx" $ "component" "mcp-server-gatekeeper" "restricted" true "indent" 10) }}
+          resources:
+            {{- toYaml .Values.McpServerGatekeeperResources | nindent 12 }}
+          volumeMounts:
+            # HOME, writable whatever the UID assigned by the SCC and with a read-only root filesystem
+            - name: tmp
+              mountPath: /tmp
+            - name: logdir
+              mountPath: /app/logs
+              readOnly: false
+{{- include "imaging.extra" (dict "ctx" $ "component" "mcp-server-gatekeeper" "field" "extraVolumeMounts" "indent" 12) }}
+{{- include "imaging.extra" (dict "ctx" $ "component" "mcp-server-gatekeeper" "field" "extraContainers" "indent" 8) }}
+{{- include "imaging.serviceAccountName" (dict "ctx" $ "component" "mcp-server-gatekeeper" "indent" 6) }}
+{{- include "imaging.hostAliases" (dict "ctx" $ "component" "mcp-server-gatekeeper" "indent" 6) }}
+  {{- if .Values.UseImagePullSecrets }}
+      imagePullSecrets:
+        - name: imagepull-sec
+  {{- end }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: logdir
+          persistentVolumeClaim:
+            claimName: pvc-mcpservergatekeeper-logs
+{{- include "imaging.extra" (dict "ctx" $ "component" "mcp-server-gatekeeper" "field" "extraVolumes" "indent" 8) }}
+{{- end }}

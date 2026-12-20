@@ -14,6 +14,7 @@ spec:
     - name: "8096"
       port: 8096
       targetPort: 8080
+{{- include "imaging.extra" (dict "ctx" $ "component" "console-sso-service" "field" "extraServicePorts" "indent" 4) }}
   selector:
     imaging.service: console-sso-service
 ---
@@ -49,6 +50,7 @@ spec:
         imaging.service: console-sso-service
     spec:
 {{- include "imaging.podSecurityContext" (dict "ctx" $ "component" "console-sso-service" "indent" 6) }}
+{{- include "imaging.priorityClassName" (dict "ctx" $ "component" "console-sso-service" "indent" 6) }}
 {{- if .Values.EnforceNodeAffinity }}
       nodeSelector:
         {{- toYaml .Values.nodeSelector | nindent 8 }}
@@ -68,11 +70,33 @@ spec:
 {{- end }}
 {{- if .Values.EnforceBalancedAffinity }}
       affinity:
+        podAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            {{- toYaml .Values.podAffinityGroupConsole | nindent 12 }}
         podAntiAffinity:
           preferredDuringSchedulingIgnoredDuringExecution:
             {{- toYaml .Values.podAffinityGroupViewer | nindent 12 }}
 {{- end }}
       initContainers:
+{{- include "imaging.extra" (dict "ctx" $ "component" "console-sso-service" "field" "extraInitContainers" "indent" 8) }}
+{{- if .Values.ReadOnlyRootFilesystem }}
+        # Read-only root filesystem: copy /opt/keycloak (written at startup) to a writable emptyDir
+        - name: init-folders
+          image: "{{ .Values.ConsoleSSOServiceImage.name }}:{{ .Values.ConsoleSSOServiceImage.tag }}"
+          imagePullPolicy: "{{ .Values.ConsoleSSOServiceImage.pullPolicy }}"
+          command:
+          - /bin/sh
+          - -c
+          - |
+            rm -rf /keycloak-volume/*
+            cp -r /opt/keycloak/* /keycloak-volume/ || true
+          volumeMounts:
+            - name: keycloak-dir
+              mountPath: /keycloak-volume
+{{- include "imaging.containerSecurityContext" (dict "ctx" $ "component" "console-sso-service" "indent" 10) }}
+          resources:
+            {{- toYaml .Values.InitContainerResources | nindent 12 }}
+{{- end }}
         - name: wait-for-postgres
           image: {{ .Values.InitUtilImage.name }}:{{ .Values.InitUtilImage.tag }}
 {{- include "imaging.containerSecurityContext" (dict "ctx" $ "component" "console-sso-service" "indent" 10) }}
@@ -86,6 +110,12 @@ spec:
 {{- else }}
             until pg_isready -h console-postgres -p 2285; do echo waiting for postgres...; sleep 2; done; echo postgres is ready!
 {{- end }}
+{{- if include "imaging.pgSsl.enabled" $ }}
+          env:
+{{- include "imaging.pgSsl.env" (dict "ctx" $ "libpq" true "indent" 12) }}
+          volumeMounts:
+{{- include "imaging.pgSsl.volumeMounts" (dict "ctx" $ "indent" 12) }}
+{{- end }}
       containers:
         - env:
 {{- range $key, $value := .Values.SSOSERVICE }}
@@ -94,15 +124,15 @@ spec:
 {{- end }}
 {{- if .Values.CustomPostgres.enable }}
             - name: KC_DB_URL
-              value: jdbc:postgresql://{{ .Values.CustomPostgres.host }}:{{ .Values.CustomPostgres.port }}/keycloak
+              value: jdbc:postgresql://{{ .Values.CustomPostgres.host }}:{{ .Values.CustomPostgres.port }}/{{ .Values.KEYCLOAK_DB }}{{ if include "imaging.pgSsl.enabled" . }}?{{ include "imaging.pgSsl.jdbcParams" . }}{{ end }}
 {{- else }}
             - name: KC_DB_URL
-              value: jdbc:postgresql://console-postgres:2285/keycloak
+              value: jdbc:postgresql://console-postgres:2285/{{ .Values.KEYCLOAK_DB }}
 {{- end }} 
             - name: KC_DB_SCHEMA
-              value: public
+              value: {{ .Values.KEYCLOAK_SCHEMA | quote }}
             - name: KC_DB_USERNAME
-              value: operator
+              value: {{ .Values.DB_USER | quote }}
             - name: KC_DB_PASSWORD
               valueFrom:
                 secretKeyRef:
@@ -154,10 +184,14 @@ spec:
               value: 10M
             - name: KC_LOG_FILE_ROTATION_ROTATE_ON_BOOT
               value: "false"
+{{- include "imaging.extra" (dict "ctx" $ "component" "console-sso-service" "field" "extraEnv" "indent" 12) }}
           image: "{{ .Values.ConsoleSSOServiceImage.name }}:{{ .Values.ConsoleSSOServiceImage.tag}}"
 {{- include "imaging.containerSecurityContext" (dict "ctx" $ "component" "console-sso-service" "indent" 10) }}
           imagePullPolicy: "{{ .Values.ConsoleSSOServiceImage.pullPolicy }}"
           name: console-sso-service
+{{- if include "imaging.probes.override" (dict "ctx" $ "component" "console-sso-service") }}
+{{- include "imaging.probes" (dict "ctx" $ "component" "console-sso-service" "indent" 10) }}
+{{- else }}
           startupProbe:
             httpGet:
               path: /auth/health/ready
@@ -176,6 +210,7 @@ spec:
             timeoutSeconds: 10
             failureThreshold: 20
             successThreshold: 1
+{{- end }}
           ports:
             - containerPort: 8080
               protocol: TCP
@@ -184,17 +219,37 @@ spec:
           volumeMounts:
             - mountPath: /opt/cast/imaging-services/logs/sso
               name: ssoservice-logs
+{{- if .Values.ReadOnlyRootFilesystem }}
+            - name: keycloak-dir
+              mountPath: /opt/keycloak
+            - name: tmp
+              mountPath: /tmp
+            - name: run
+              mountPath: /var/run
+{{- end }}
+{{- include "imaging.pgSsl.volumeMounts" (dict "ctx" $ "ini" false "indent" 12) }}
+{{- include "imaging.extra" (dict "ctx" $ "component" "console-sso-service" "field" "extraVolumeMounts" "indent" 12) }}
+{{- include "imaging.extra" (dict "ctx" $ "component" "console-sso-service" "field" "extraContainers" "indent" 8) }}
       restartPolicy: Always
       volumes:
         - name: ssoservice-logs
           persistentVolumeClaim:
             claimName: pvc-ssoservice-logs
-{{- if .Values.ServiceAccountName }}
-      serviceAccountName: {{ .Values.ServiceAccountName }}
+{{- if .Values.ReadOnlyRootFilesystem }}
+        - name: keycloak-dir
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+        - name: run
+          emptyDir: {}
 {{- end }}
-{{- if .Values.UseImagePullSecrets }}       
+{{- include "imaging.pgSsl.volumes" (dict "ctx" $ "ini" false "indent" 8) }}
+{{- include "imaging.extra" (dict "ctx" $ "component" "console-sso-service" "field" "extraVolumes" "indent" 8) }}
+{{- include "imaging.serviceAccountName" (dict "ctx" $ "component" "console-sso-service" "indent" 6) }}
+{{- include "imaging.hostAliases" (dict "ctx" $ "component" "console-sso-service" "indent" 6) }}
+{{- if .Values.UseImagePullSecrets }}
       imagePullSecrets:
-        - name: imagepull-sec  
+        - name: imagepull-sec
 {{- end }}
 ---
 apiVersion: batch/v1
@@ -213,7 +268,17 @@ spec:
         {{- include "imaging.metadata" (dict "ctx" $ "kind" "job" "component" "console-sso-service" "field" "annotations" "indent" 8) }}
         sidecar.istio.io/inject: "false"
     spec:
+{{- if .Values.EnforceBalancedAffinity }}
+      affinity:
+        podAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            {{- toYaml .Values.podAffinityGroupConsole | nindent 12 }}
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            {{- toYaml .Values.podAffinityGroupViewer | nindent 12 }}
+{{- end }}
 {{- include "imaging.podSecurityContext" (dict "ctx" $ "component" "console-sso-service" "restricted" true "indent" 6) }}
+{{- include "imaging.priorityClassName" (dict "ctx" $ "component" "console-sso-service" "indent" 6) }}
       restartPolicy: Never
 {{- if .Values.ServiceAccountName }}
       serviceAccountName: {{ .Values.ServiceAccountName }}
@@ -221,6 +286,11 @@ spec:
 {{- if .Values.UseImagePullSecrets }}
       imagePullSecrets:
         - name: imagepull-sec
+{{- end }}
+{{- include "imaging.hostAliases" (dict "ctx" $ "component" "keycloak-init" "indent" 6) }}
+{{- with include "imaging.extra" (dict "ctx" $ "component" "keycloak-init" "field" "extraInitContainers" "indent" 8) }}
+      initContainers:
+{{- . }}
 {{- end }}
       containers:
         - name: keycloak-init
@@ -239,11 +309,13 @@ spec:
               value: "{{ .Values.KCADMIN_USERNAME }}"
             - name: KCADMIN_PASSWORD
               value: "admin"
+{{- include "imaging.extra" (dict "ctx" $ "component" "keycloak-init" "field" "extraEnv" "indent" 12) }}
           command: ["sh", "-c", "/init-keycloak.sh"]
           volumeMounts:
             - name: keycloak-init-script
-              mountPath: "/init-keycloak.sh"               
+              mountPath: "/init-keycloak.sh"
               subPath: init-keycloak.sh
+{{- include "imaging.extra" (dict "ctx" $ "component" "keycloak-init" "field" "extraVolumeMounts" "indent" 12) }}
 {{- include "imaging.containerSecurityContext" (dict "ctx" $ "component" "console-sso-service" "restricted" true "indent" 10) }}
           resources:
             {{- toYaml .Values.InitContainerResources | nindent 12 }}
@@ -252,3 +324,4 @@ spec:
           configMap:
             name: keycloak-init-script
             defaultMode: 0775
+{{- include "imaging.extra" (dict "ctx" $ "component" "keycloak-init" "field" "extraVolumes" "indent" 8) }}

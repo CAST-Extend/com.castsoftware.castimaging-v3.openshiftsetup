@@ -16,6 +16,7 @@ spec:
   - name: http
     port: 8285
     targetPort: 8285
+{{- include "imaging.extra" (dict "ctx" $ "component" "mcp-server" "field" "extraServicePorts" "indent" 2) }}
   selector:
     imaging.service: mcp-server
 ---
@@ -70,13 +71,18 @@ spec:
   {{- end }}
   {{- if .Values.EnforceBalancedAffinity }}
       affinity:
+        podAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            {{- toYaml .Values.podAffinityGroupViewer | nindent 12 }}
         podAntiAffinity:
           preferredDuringSchedulingIgnoredDuringExecution:
             {{- toYaml .Values.podAffinityGroupConsole | nindent 12 }}
   {{- end }}
       # UID/GID and fsGroup are assigned by the OpenShift SCC (restricted-v2), not by the chart
 {{- include "imaging.podSecurityContext" (dict "ctx" $ "component" "mcp-server" "restricted" true "indent" 6) }}
+{{- include "imaging.priorityClassName" (dict "ctx" $ "component" "mcp-server" "indent" 6) }}
       initContainers:
+{{- include "imaging.extra" (dict "ctx" $ "component" "mcp-server" "field" "extraInitContainers" "indent" 8) }}
         - name: neo4j-and-control-panel-healthcheck
           image: {{ .Values.InitUtilImage.name }}:{{ .Values.InitUtilImage.tag }}
           imagePullPolicy: "{{ .Values.InitUtilImage.pullPolicy }}"
@@ -147,9 +153,13 @@ spec:
               value: "/opt/cast/mcp-suite/logs/telemetry/telemetry.jsonl"
             - name: HOME                          # the arbitrary UID assigned by the SCC has no home directory
               value: "/tmp"
+{{- include "imaging.extra" (dict "ctx" $ "component" "mcp-server" "field" "extraEnv" "indent" 12) }}
           image: "{{ .Values.McpServerImage.name }}:{{ .Values.McpServerImage.tag}}"
           imagePullPolicy: "{{ .Values.McpServerImage.pullPolicy }}"
           name: mcp-server
+{{- if include "imaging.probes.override" (dict "ctx" $ "component" "mcp-server") }}
+{{- include "imaging.probes" (dict "ctx" $ "component" "mcp-server" "indent" 10) }}
+{{- else }}
           startupProbe:
             httpGet:
               path: /mcp/healthcheck
@@ -168,6 +178,7 @@ spec:
             timeoutSeconds: 10
             failureThreshold: 20
             successThreshold: 1
+{{- end }}
           ports:
             - containerPort: 8285
               protocol: TCP
@@ -190,9 +201,10 @@ spec:
               mountPath: /opt/cast/mcp-suite/config/mcp_servers.json
               subPath: mcp_servers.json
               readOnly: true
-  {{- if .Values.ServiceAccountName }}
-      serviceAccountName: {{ .Values.ServiceAccountName }}
-  {{- end }}
+{{- include "imaging.extra" (dict "ctx" $ "component" "mcp-server" "field" "extraVolumeMounts" "indent" 12) }}
+{{- include "imaging.extra" (dict "ctx" $ "component" "mcp-server" "field" "extraContainers" "indent" 8) }}
+{{- include "imaging.serviceAccountName" (dict "ctx" $ "component" "mcp-server" "indent" 6) }}
+{{- include "imaging.hostAliases" (dict "ctx" $ "component" "mcp-server" "indent" 6) }}
   {{- if .Values.UseImagePullSecrets }}
       imagePullSecrets:
         - name: imagepull-sec
@@ -211,4 +223,5 @@ spec:
         - name: mcpserverregistry
           configMap:
             name: mcpserver-registry
+{{- include "imaging.extra" (dict "ctx" $ "component" "mcp-server" "field" "extraVolumes" "indent" 8) }}
 {{- end }}

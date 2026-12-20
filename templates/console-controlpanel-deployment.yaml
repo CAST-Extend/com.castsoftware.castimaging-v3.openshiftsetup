@@ -17,6 +17,7 @@ spec:
     - name: "8098"
       port: 8098
       targetPort: 8098
+{{- include "imaging.extra" (dict "ctx" $ "component" "console-control-panel" "field" "extraServicePorts" "indent" 4) }}
   selector:
     imaging.service: console-control-panel
 ---
@@ -52,6 +53,7 @@ spec:
         imaging.service: console-control-panel
     spec:
 {{- include "imaging.podSecurityContext" (dict "ctx" $ "component" "console-control-panel" "indent" 6) }}
+{{- include "imaging.priorityClassName" (dict "ctx" $ "component" "console-control-panel" "indent" 6) }}
 {{- if .Values.EnforceNodeAffinity }}
       nodeSelector:
         {{- toYaml .Values.nodeSelector | nindent 8 }}
@@ -72,11 +74,15 @@ spec:
 {{- end }}
 {{- if .Values.EnforceBalancedAffinity }}
       affinity:
+        podAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            {{- toYaml .Values.podAffinityGroupConsole | nindent 12 }}
         podAntiAffinity:
           preferredDuringSchedulingIgnoredDuringExecution:
             {{- toYaml .Values.podAffinityGroupViewer | nindent 12 }}
 {{- end }}
       initContainers:
+{{- include "imaging.extra" (dict "ctx" $ "component" "console-control-panel" "field" "extraInitContainers" "indent" 6) }}
       - name: wait-for-postgres
         image: {{ .Values.InitUtilImage.name }}:{{ .Values.InitUtilImage.tag }}
 {{- include "imaging.containerSecurityContext" (dict "ctx" $ "component" "console-control-panel" "indent" 8) }}
@@ -90,6 +96,12 @@ spec:
 {{- else }}
           until pg_isready -h console-postgres -p 2285; do echo waiting for postgres...; sleep 2; done; echo postgres is ready!
 {{- end }}
+{{- if include "imaging.pgSsl.enabled" $ }}
+        env:
+{{- include "imaging.pgSsl.env" (dict "ctx" $ "libpq" true "indent" 10) }}
+        volumeMounts:
+{{- include "imaging.pgSsl.volumeMounts" (dict "ctx" $ "indent" 10) }}
+{{- end }}
       - name: postgres-scripts-ssl-setup
         image: {{ .Values.InitUtilImage.name }}:{{ .Values.InitUtilImage.tag }}
 {{- include "imaging.containerSecurityContext" (dict "ctx" $ "component" "console-control-panel" "indent" 8) }}
@@ -100,23 +112,18 @@ spec:
               secretKeyRef:
                 name: {{ .Values.existingSecret | default "imaging-pwd-sec" }}
                 key: operator-db-password
+{{- include "imaging.pgSsl.env" (dict "ctx" $ "libpq" true "indent" 10) }}
         command:
         - /bin/sh
         - -c
         - |
-{{- if .Values.EnablePostgresSSL }}
-          echo "Copy postgres SSL files."
-          cp /tmp/certs/* /etc/ssl/certs-postgres
-          chmod 0600 /etc/ssl/certs-postgres/client-key.pem
-          ls -l /etc/ssl/certs-postgres
-{{- end }}
           echo "Running context URL updates..."
 {{- if .Values.CustomPostgres.enable }}
-          psql -h {{ .Values.CustomPostgres.host }} -p {{ .Values.CustomPostgres.port }} -U operator -d postgres -f /home/imaging/sql/contexturl-controlpanel-update-script.sql
-          psql -h {{ .Values.CustomPostgres.host }} -p {{ .Values.CustomPostgres.port }} -U operator -d keycloak -f /home/imaging/sql/contexturl-keycloak-update-script.sql
+          psql -h {{ .Values.CustomPostgres.host }} -p {{ .Values.CustomPostgres.port }} -U {{ .Values.DB_USER }} -d {{ .Values.DB_DATABASE }} -f /home/imaging/sql/contexturl-controlpanel-update-script.sql
+          {{ if ne .Values.KEYCLOAK_SCHEMA "public" }}PGOPTIONS="-c search_path={{ .Values.KEYCLOAK_SCHEMA }}" {{ end }}psql -h {{ .Values.CustomPostgres.host }} -p {{ .Values.CustomPostgres.port }} -U {{ .Values.DB_USER }} -d {{ .Values.KEYCLOAK_DB }} -f /home/imaging/sql/contexturl-keycloak-update-script.sql
 {{- else }}
-          psql -h console-postgres -p 2285 -U operator -d postgres -f /home/imaging/sql/contexturl-controlpanel-update-script.sql
-          psql -h console-postgres -p 2285 -U operator -d keycloak -f /home/imaging/sql/contexturl-keycloak-update-script.sql
+          psql -h console-postgres -p 2285 -U {{ .Values.DB_USER }} -d {{ .Values.DB_DATABASE }} -f /home/imaging/sql/contexturl-controlpanel-update-script.sql
+          {{ if ne .Values.KEYCLOAK_SCHEMA "public" }}PGOPTIONS="-c search_path={{ .Values.KEYCLOAK_SCHEMA }}" {{ end }}psql -h console-postgres -p 2285 -U {{ .Values.DB_USER }} -d {{ .Values.KEYCLOAK_DB }} -f /home/imaging/sql/contexturl-keycloak-update-script.sql
 {{- end }}
           echo "Done."
         volumeMounts:
@@ -126,13 +133,7 @@ spec:
           - name: contexturl-keycloak-update-script
             mountPath: /home/imaging/sql/contexturl-keycloak-update-script.sql
             subPath: contexturl-keycloak-update-script.sql
-{{- if .Values.EnablePostgresSSL }}
-          - name: ssl-certs
-            mountPath: /tmp/certs
-            readOnly: true
-          - name: postgres-ssl-files
-            mountPath: /etc/ssl/certs-postgres
-{{- end }}
+{{- include "imaging.pgSsl.volumeMounts" (dict "ctx" $ "indent" 10) }}
       containers:
         - env:
 {{- range $key, $value := .Values.CONTROLPANEL }}
@@ -159,9 +160,15 @@ spec:
               value: "2285"              
 {{- end }}
             - name: DB_USERNAME
-              value: operator
+              value: {{ .Values.DB_USER | quote }}
             - name: DB_DATABASE
-              value: postgres
+              value: {{ .Values.DB_DATABASE | quote }}
+{{- if include "imaging.pgSsl.enabled" $ }}
+            # SSL parameters (the application appends "currentSchema=control_panel"); copied at the first start to the
+            # configuration of console-service and console-analysis-node (same CA path in their pods)
+            - name: DB_URL
+              value: "jdbc:postgresql://{{ .Values.CustomPostgres.host }}:{{ .Values.CustomPostgres.port }}/{{ .Values.DB_DATABASE }}?{{ include "imaging.pgSsl.jdbcParams" . }}&"
+{{- end }}
             - name: DB_ENCRYPTED_PASSWORD
               valueFrom:
                 secretKeyRef:
@@ -186,10 +193,6 @@ spec:
             - name: KEYCLOAK_URI
               value: {{ .Values.FrontEndHost }}
 {{- end }}
-{{- if .Values.EnablePostgresSSL }}
-            - name: CASTCONNECTIONEXTRAPARAMETERS
-              value: /etc/ssl/certs-postgres/sslconfig.ini
-{{- end }}
             - name: DASHBOARD_STANDALONE_ENABLED
               value: "{{ .Values.DASHBOARD_STANDALONE_ENABLED }}"
 {{- if .Values.SMTP.enable }}
@@ -213,10 +216,15 @@ spec:
 {{- end }}
             - name: LOGS_FOLDER
               value: /opt/cast/imaging-services/logs/control-panel
+{{- include "imaging.pgSsl.env" (dict "ctx" $ "ini" true "libpq" false "indent" 12) }}
+{{- include "imaging.extra" (dict "ctx" $ "component" "console-control-panel" "field" "extraEnv" "indent" 12) }}
           image: "{{ .Values.ConsoleControlPaneImage.name }}:{{ .Values.ConsoleControlPaneImage.tag}}"
 {{- include "imaging.containerSecurityContext" (dict "ctx" $ "component" "console-control-panel" "indent" 10) }}
           imagePullPolicy: "{{ .Values.ConsoleControlPaneImage.pullPolicy }}"
           name: console-control-panel
+{{- if include "imaging.probes.override" (dict "ctx" $ "component" "console-control-panel") }}
+{{- include "imaging.probes" (dict "ctx" $ "component" "console-control-panel" "indent" 10) }}
+{{- else }}
           startupProbe:
             httpGet:
               path: /actuator/health/readiness
@@ -235,6 +243,7 @@ spec:
             timeoutSeconds: 10
             failureThreshold: 20
             successThreshold: 1
+{{- end }}
           ports:
             - containerPort: 2381
               protocol: TCP
@@ -247,11 +256,15 @@ spec:
               name: shared-datadir
             - mountPath: /opt/cast/imaging-services/logs/control-panel
               name: controlpanel-logs
-{{- if .Values.EnablePostgresSSL }}
-            - name: postgres-ssl-files
-              mountPath: /etc/ssl/certs-postgres
-              readOnly: true
+{{- if .Values.ReadOnlyRootFilesystem }}
+            - name: tmp
+              mountPath: /tmp
+            - name: run
+              mountPath: /var/run
 {{- end }}
+{{- include "imaging.pgSsl.volumeMounts" (dict "ctx" $ "ini" true "indent" 12) }}
+{{- include "imaging.extra" (dict "ctx" $ "component" "console-control-panel" "field" "extraVolumeMounts" "indent" 12) }}
+{{- include "imaging.extra" (dict "ctx" $ "component" "console-control-panel" "field" "extraContainers" "indent" 8) }}
       restartPolicy: Always
       volumes:
         - name: shared-datadir
@@ -268,17 +281,16 @@ spec:
           configMap:
             name: contexturl-keycloak-update-script
             defaultMode: 0755
-{{- if .Values.EnablePostgresSSL }}
-        - name: ssl-certs
-          secret:
-            secretName: ssl-certs
-            defaultMode: 0644
-        - name: postgres-ssl-files
+{{- if .Values.ReadOnlyRootFilesystem }}
+        # /tmp (chunked upload of the imported applications): emptyDir or ephemeral PVC (WorkVolumes)
+{{- include "imaging.workVolume" (dict "ctx" $ "name" "tmp" "component" "console-control-panel" "indent" 8) }}
+        - name: run
           emptyDir: {}
 {{- end }}
-{{- if .Values.ServiceAccountName }}
-      serviceAccountName: {{ .Values.ServiceAccountName }}
-{{- end }}
+{{- include "imaging.pgSsl.volumes" (dict "ctx" $ "ini" true "indent" 8) }}
+{{- include "imaging.extra" (dict "ctx" $ "component" "console-control-panel" "field" "extraVolumes" "indent" 8) }}
+{{- include "imaging.serviceAccountName" (dict "ctx" $ "component" "console-control-panel" "indent" 6) }}
+{{- include "imaging.hostAliases" (dict "ctx" $ "component" "console-control-panel" "indent" 6) }}
 {{- if .Values.UseImagePullSecrets }}       
       imagePullSecrets:
         - name: imagepull-sec  

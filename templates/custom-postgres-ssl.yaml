@@ -1,0 +1,35 @@
+{{- /*
+  External PostgreSQL SSL with server certificate verification (CustomPostgres.ssl), see "imaging.pgSsl.*" in
+  _helpers.tpl: sslconfig.ini read through CASTCONNECTIONEXTRAPARAMETERS, and the Secret of the CA chain when it is
+  given in the values (caCertificate).
+*/ -}}
+{{- if include "imaging.pgSsl.enabled" . }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  {{- include "imaging.metadata" (dict "ctx" $ "kind" "configMap" "component" "console-postgres" "field" "annotations" "indent" 2 "block" true) }}
+  {{- include "imaging.metadata" (dict "ctx" $ "kind" "configMap" "component" "console-postgres" "field" "labels" "indent" 2 "block" true) }}
+  name: postgres-ssl-config
+  namespace: {{ .Release.Namespace }}
+data:
+  # One section per server: [<host>:<port>], host as in the connection URLs (lowercase)
+  sslconfig.ini: |
+    [{{ .Values.CustomPostgres.host }}:{{ .Values.CustomPostgres.port }}]
+    ssl=true
+    sslmode={{ include "imaging.pgSsl.mode" . }}
+    sslrootcert={{ include "imaging.pgSsl.caPath" . }}
+{{- with .Values.CustomPostgres.ssl.caCertificate }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  {{- include "imaging.metadata" (dict "ctx" $ "kind" "secret" "component" "console-postgres" "field" "annotations" "indent" 2 "block" true) }}
+  {{- include "imaging.metadata" (dict "ctx" $ "kind" "secret" "component" "console-postgres" "field" "labels" "indent" 2 "block" true) }}
+  name: postgres-ssl-ca
+  namespace: {{ $.Release.Namespace }}
+type: Opaque
+stringData:
+  {{ $.Values.CustomPostgres.ssl.caFile | default "ca.crt" }}: |
+{{ . | trim | indent 4 }}
+{{- end }}
+{{- end }}

@@ -127,7 +127,8 @@ Security contexts (values: podSecurityContext, containerSecurityContext, compone
 Merged in this order, the last one wins:
   1. the security context set by the chart ("restricted" true: runAsNonRoot + seccompProfile RuntimeDefault for
      a pod, allowPrivilegeEscalation false + drop ALL capabilities for a container, plus seccompProfile
-     RuntimeDefault when "seccomp" is true, plus readOnlyRootFilesystem true when "readOnlyRootFilesystem" is true)
+     RuntimeDefault when "seccomp" is true, plus readOnlyRootFilesystem true when "readOnlyRootFilesystem" is true
+     or when the ReadOnlyRootFilesystem value is true: all the containers then get a read-only root filesystem)
   2. podSecurityContext / containerSecurityContext
   3. componentSecurityContext.<component>.pod / .container
 Maps (seccompProfile, seLinuxOptions, capabilities...) are merged key by key, a null value removes the key.
@@ -152,10 +153,139 @@ Each line is preceded by a newline, so the include must be written with "{{-".
 {{- if .seccomp -}}
 {{- $_ := set $defaults "seccompProfile" (dict "type" "RuntimeDefault") -}}
 {{- end -}}
-{{- if .readOnlyRootFilesystem -}}
+{{- if or .readOnlyRootFilesystem .ctx.Values.ReadOnlyRootFilesystem -}}
 {{- $_ := set $defaults "readOnlyRootFilesystem" true -}}
 {{- end -}}
 {{- include "imaging.securityContext" (dict "ctx" .ctx "component" .component "field" "container" "defaults" $defaults "indent" .indent) -}}
+{{- end -}}
+
+{{/*
+Pod priority class (values: priorityClassName, componentPriorityClassName).
+componentPriorityClassName.<component> wins over priorityClassName. Nothing is rendered when both are empty.
+Called with a dict: "ctx" = root context, "component" = componentPriorityClassName key, "indent" = indentation
+of the "priorityClassName:" key (pod spec level).
+Each line is preceded by a newline, so the include must be written with "{{-".
+*/}}
+{{- define "imaging.priorityClassName" -}}
+{{- $v := .ctx.Values -}}
+{{- $name := $v.priorityClassName -}}
+{{- with $v.componentPriorityClassName }}{{ with index . $.component }}{{ $name = . }}{{ end }}{{ end -}}
+{{- with $name }}
+{{ printf "priorityClassName: %s" (. | quote) | indent $.indent }}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Extra items of a component (value: componentExtras.<component>.<field>), e.g. a TLS sidecar and its volumes.
+field: extraInitContainers (rendered BEFORE the init containers of the chart, so that they can provide what the
+next ones need, e.g. certificates or a native sidecar with restartPolicy: Always), extraContainers, extraVolumes,
+extraVolumeMounts (main container), extraEnv (main container), extraServicePorts (ports added to the component
+Service) or hostAliases (entries added to /etc/hosts of the pod).
+The list is rendered through tpl: values may use {{ .Release.Namespace }}, {{ .Values.xxx }}... and
+{{ .Component }} (name of the component), so that the same block can be shared by several components.
+Called with a dict: "ctx" = root context, "component" = component name (same names as componentMetadata),
+"field" = field name, "indent" = indentation of the list items ("- ").
+Renders nothing unless ExtensionHooks.enable is true.
+Each line is preceded by a newline, so the include must be written with "{{-".
+*/}}
+{{- define "imaging.extra" -}}
+{{- $c := dict -}}
+{{- if (.ctx.Values.ExtensionHooks | default dict).enable -}}
+{{- with .ctx.Values.componentExtras }}{{ with index . $.component }}{{ $c = . }}{{ end }}{{ end -}}
+{{- end -}}
+{{- with index $c .field }}
+{{ tpl (toYaml .) (merge (dict "Component" $.component) $.ctx) | indent $.indent }}
+{{- end -}}
+{{- end -}}
+
+{{/*
+spec.hostAliases of a pod (value: componentExtras.<component>.hostAliases, only when ExtensionHooks.enable is true).
+Called with a dict: "ctx" = root context, "component" = component name, "indent" = indentation of "hostAliases:".
+Each line is preceded by a newline, so the include must be written with "{{-".
+*/}}
+{{- define "imaging.hostAliases" -}}
+{{- $items := include "imaging.extra" (dict "ctx" .ctx "component" .component "field" "hostAliases" "indent" (add .indent 2 | int)) -}}
+{{- with $items }}
+{{ "hostAliases:" | indent $.indent }}
+{{- . }}
+{{- end -}}
+{{- end -}}
+
+{{/*
+spec.serviceAccountName of a pod: componentExtras.<component>.serviceAccountName (only when
+ExtensionHooks.enable is true), else ServiceAccountName.
+Called with a dict: "ctx" = root context, "component" = component name, "indent" = indentation.
+Each line is preceded by a newline, so the include must be written with "{{-".
+*/}}
+{{- define "imaging.serviceAccountName" -}}
+{{- $name := .ctx.Values.ServiceAccountName -}}
+{{- if (.ctx.Values.ExtensionHooks | default dict).enable -}}
+{{- with .ctx.Values.componentExtras }}{{ with index . $.component }}{{ with .serviceAccountName }}{{ $name = . }}{{ end }}{{ end }}{{ end -}}
+{{- end -}}
+{{- with $name }}
+{{ printf "serviceAccountName: %s" . | indent $.indent }}
+{{- end -}}
+{{- end -}}
+
+{{/*
+tls block of a Route (Routes.tls true), used when ExtensionHooks.enable is true, according to the termination:
+  edge (default) / reencrypt: certificate and key from tls.certificate / tls.key (reencrypt: plus the
+    destination CA, CA of the certificate served by the pod)
+  passthrough: no certificate on the Route, TLS is terminated in the pod (e.g. by a sidecar)
+Called with a dict: "ctx" = root context, "indent" = indentation of "tls:", "termination" (default "edge"),
+"destinationCA" (optional).
+Each line is preceded by a newline, so the include must be written with "{{-".
+*/}}
+{{- define "imaging.routeTls" -}}
+{{- $v := .ctx.Values -}}
+{{- if $v.Routes.tls -}}
+{{- $termination := .termination | default "edge" -}}
+{{- $tls := dict "termination" $termination "insecureEdgeTerminationPolicy" "None" -}}
+{{- if ne $termination "passthrough" -}}
+{{- $_ := set $tls "certificate" $v.tls.certificate -}}
+{{- $_ := set $tls "key" $v.tls.key -}}
+{{- end -}}
+{{- if and (eq $termination "reencrypt") .destinationCA -}}
+{{- $_ := set $tls "destinationCACertificate" .destinationCA -}}
+{{- end }}
+{{ "tls:" | indent .indent }}
+{{ toYaml $tls | indent (add .indent 2 | int) }}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Writable work volume (value: WorkVolumes): console-analysis-node / console-control-panel with ReadOnlyRootFilesystem,
+viewer-etl always.
+type "emptyDir" (default): emptyDir, counted in the pod ephemeral-storage limit/quota.
+type "ephemeral": generic ephemeral volume, a PVC created and deleted with the pod (content reset at each pod start as
+with an emptyDir) on the storageClassName StorageClass (default DiskClassName), of size (default 10Gi): not counted in
+the ephemeral-storage limit/quota, but in the storage quota.
+type, size and storageClassName are read from WorkVolumes.volumes.<component>.<volume name> first, then from
+WorkVolumes (global defaults).
+Called with a dict: "ctx" = root context, "name" = volume name, "component" = imaging.service label of the PVC,
+"indent" = indentation of the volume list item ("- name:").
+Each line is preceded by a newline, so the include must be written with "{{-".
+*/}}
+{{- define "imaging.workVolume" -}}
+{{- $wv := .ctx.Values.WorkVolumes | default dict -}}
+{{- $ov := dict -}}
+{{- with $wv.volumes }}{{ with index . $.component }}{{ with index . $.name }}{{ $ov = . }}{{ end }}{{ end }}{{ end -}}
+{{- $type := $ov.type | default $wv.type | default "emptyDir" -}}
+{{- $vol := dict -}}
+{{- if eq $type "ephemeral" -}}
+{{- $claim := dict
+      "metadata" (dict "labels" (dict "app" "castimaging" "imaging.service" .component))
+      "spec" (dict "accessModes" (list "ReadWriteOnce")
+                   "storageClassName" ($ov.storageClassName | default $wv.storageClassName | default .ctx.Values.DiskClassName)
+                   "resources" (dict "requests" (dict "storage" ($ov.size | default $wv.size | default "10Gi")))) -}}
+{{- $_ := set $vol "ephemeral" (dict "volumeClaimTemplate" $claim) -}}
+{{- else if eq $type "emptyDir" -}}
+{{- $_ := set $vol "emptyDir" dict -}}
+{{- else -}}
+{{- fail (printf "WorkVolumes type of %s/%s must be emptyDir or ephemeral, got %q" .component .name $type) -}}
+{{- end }}
+{{ printf "- name: %s" .name | indent .indent }}
+{{ toYaml $vol | indent (add .indent 2 | int) }}
 {{- end -}}
 
 {{- define "imaging.securityContext" -}}
@@ -179,4 +309,153 @@ Each line is preceded by a newline, so the include must be written with "{{-".
 {{ "securityContext:" | indent .indent }}
 {{- toYaml $out | nindent (int (add .indent 2)) }}
 {{- end -}}
+{{- end -}}
+
+{{/*
+Flattened property names of a nested map, one per line (e.g. "jobs.threadPoolSize").
+Keys that already contain dots are kept as is, as Spring reads them the same way as nested keys.
+Usage: include "imaging.flattenKeys" (list "" <map>)
+*/}}
+{{- define "imaging.flattenKeys" -}}
+{{- $prefix := index . 0 -}}
+{{- range $k, $v := index . 1 -}}
+{{- $key := printf "%v" $k -}}
+{{- if $prefix -}}{{- $key = printf "%s.%s" $prefix $key -}}{{- end -}}
+{{- if kindIs "map" $v -}}
+{{- include "imaging.flattenKeys" (list $key $v) -}}
+{{- else -}}
+{{ $key }}{{ "\n" }}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Custom Dashboards configuration files (see files/dashboards-config/README.md).
+files/dashboards-config/ mirrors /app/resources/config/ in the dashboards-v3 image: every file found there
+(except README.md) is mounted at the same relative path.
+Output (YAML): <ConfigMap key>: {src: <chart file path>, mount: <path in the container>}
+*/}}
+{{- define "imaging.dashboardsConfigFiles" -}}
+{{- $root := "files/dashboards-config/" -}}
+{{- $files := dict -}}
+{{- range $path, $_ := .Files.Glob (printf "%s**" $root) -}}
+{{- if ne $path (printf "%sREADME.md" $root) -}}
+{{- $rel := trimPrefix $root $path -}}
+{{- $key := replace "/" "__" $rel -}}
+{{- if not (regexMatch "^[-._a-zA-Z0-9]+$" $key) -}}
+{{- fail (printf "%s: file and folder names may only contain letters, digits, '-', '_' and '.'" $path) -}}
+{{- end -}}
+{{- $_ := set $files $key (dict "src" $path "mount" (printf "/app/resources/config/%s" $rel)) -}}
+{{- end -}}
+{{- end -}}
+{{- toYaml $files -}}
+{{- end -}}
+
+{{/*
+SSL with server certificate verification towards the external PostgreSQL server (CustomPostgres.ssl).
+The CA chain is mounted in /etc/ssl/postgres (directory: Secret caSecret, Secret created from caCertificate, or the
+pod volume caVolume provided with componentExtras.<component>.extraVolumes, e.g. filled by a Vault init container),
+and the connection settings point to it:
+  - pgjdbc URLs (control-panel DB_URL, Keycloak KC_DB_URL): sslmode / sslrootcert parameters;
+  - libpq (psql, pg_isready) and asyncpg: PGSSLMODE / PGSSLROOTCERT (paths only, not the certificates);
+  - CAST components reading CASTCONNECTIONEXTRAPARAMETERS (Java connections to the application schemas, analysis
+    engine, dashboards, ETL exporter): sslconfig.ini of the ConfigMap postgres-ssl-config (/etc/ssl/postgres-config).
+"imaging.pgSsl.enabled" renders "true" or nothing.
+*/}}
+{{- define "imaging.pgSsl.enabled" -}}
+{{- if and .Values.CustomPostgres.enable (.Values.CustomPostgres.ssl | default dict).enable }}true{{ end -}}
+{{- end -}}
+
+{{- define "imaging.pgSsl.caPath" -}}
+/etc/ssl/postgres/{{ .Values.CustomPostgres.ssl.caFile | default "ca.crt" }}
+{{- end -}}
+
+{{- define "imaging.pgSsl.mode" -}}
+{{ .Values.CustomPostgres.ssl.sslmode | default "verify-full" }}
+{{- end -}}
+
+{{/* pgjdbc URL parameters (without leading "?" / "&") */}}
+{{- define "imaging.pgSsl.jdbcParams" -}}
+sslmode={{ include "imaging.pgSsl.mode" . }}&sslrootcert={{ include "imaging.pgSsl.caPath" . }}
+{{- end -}}
+
+{{/*
+Environment variables of a container connecting to the external PostgreSQL server. Called with a dict:
+"ctx" = root context, "indent" = indentation of the "- name:" lines, "libpq" = true for PGSSLMODE / PGSSLROOTCERT,
+"ini" = true for CASTCONNECTIONEXTRAPARAMETERS. Renders nothing when CustomPostgres.ssl is not enabled.
+Each line is preceded by a newline, so the include must be written with "{{-".
+*/}}
+{{- define "imaging.pgSsl.env" -}}
+{{- if include "imaging.pgSsl.enabled" .ctx }}
+{{- $l := list }}
+{{- if .libpq }}
+{{- $l = append $l (dict "name" "PGSSLMODE" "value" (include "imaging.pgSsl.mode" .ctx)) }}
+{{- $l = append $l (dict "name" "PGSSLROOTCERT" "value" (include "imaging.pgSsl.caPath" .ctx)) }}
+{{- end }}
+{{- if .ini }}
+{{- $l = append $l (dict "name" "CASTCONNECTIONEXTRAPARAMETERS" "value" "/etc/ssl/postgres-config/sslconfig.ini") }}
+{{- end }}
+{{- with $l }}
+{{ toYaml . | indent $.indent }}
+{{- end }}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Volume mounts of a container connecting to the external PostgreSQL server (same dict as "imaging.pgSsl.env", "ini" =
+true to also mount sslconfig.ini).
+*/}}
+{{- define "imaging.pgSsl.volumeMounts" -}}
+{{- if include "imaging.pgSsl.enabled" .ctx }}
+{{- $l := list (dict "name" (.ctx.Values.CustomPostgres.ssl.caVolume | default "postgres-ca") "mountPath" "/etc/ssl/postgres" "readOnly" true) }}
+{{- if .ini }}
+{{- /* subPath: control-panel requires a regular file (Files.isRegularFile with NOFOLLOW_LINKS), and a ConfigMap
+       volume exposes its keys as symlinks. A subPath mount is not updated live: restart the pods after a change. */}}
+{{- $l = append $l (dict "name" "postgres-ssl-config" "mountPath" "/etc/ssl/postgres-config/sslconfig.ini" "subPath" "sslconfig.ini" "readOnly" true) }}
+{{- end }}
+{{ toYaml $l | indent .indent }}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Volumes of a pod connecting to the external PostgreSQL server ("ctx", "indent", "ini"). With caVolume, the CA volume
+is provided by componentExtras.<component>.extraVolumes.
+*/}}
+{{- define "imaging.pgSsl.volumes" -}}
+{{- if include "imaging.pgSsl.enabled" .ctx }}
+{{- $ssl := .ctx.Values.CustomPostgres.ssl }}
+{{- $l := list }}
+{{- if not $ssl.caVolume }}
+{{- $l = append $l (dict "name" "postgres-ca" "secret" (dict "secretName" ($ssl.caSecret | default "postgres-ssl-ca") "defaultMode" 0444)) }}
+{{- end }}
+{{- if .ini }}
+{{- $l = append $l (dict "name" "postgres-ssl-config" "configMap" (dict "name" "postgres-ssl-config" "defaultMode" 0444)) }}
+{{- end }}
+{{- with $l }}
+{{ toYaml . | indent $.indent }}
+{{- end }}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Probes of the main container replaced by componentExtras.<component>.probes (only when ExtensionHooks.enable is true).
+"imaging.probes.override" renders "true" when the component has a probes map; "imaging.probes" renders its
+startupProbe / livenessProbe / readinessProbe (rendered with tpl, {{ .Component }} = component name). A probe absent
+from the map is not set: the map replaces all the probes of the chart for this container.
+Called with a dict: "ctx" = root context, "component" = component name, "indent" = indentation of the probe keys.
+*/}}
+{{- define "imaging.probes.override" -}}
+{{- if (.ctx.Values.ExtensionHooks | default dict).enable -}}
+{{- with .ctx.Values.componentExtras }}{{ with index . $.component }}{{ if .probes }}true{{ end }}{{ end }}{{ end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "imaging.probes" -}}
+{{- $probes := index (index .ctx.Values.componentExtras .component) "probes" -}}
+{{- range $k := list "startupProbe" "livenessProbe" "readinessProbe" }}
+{{- with index $probes $k }}
+{{ printf "%s:" $k | indent $.indent }}
+{{ tpl (toYaml .) (merge (dict "Component" $.component) $.ctx) | indent (add $.indent 2 | int) }}
+{{- end }}
+{{- end }}
 {{- end -}}

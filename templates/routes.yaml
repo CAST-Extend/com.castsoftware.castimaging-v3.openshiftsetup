@@ -18,7 +18,10 @@ metadata:
   {{- end }}
 spec:
   host: {{ (urlParse .Values.FrontEndHost).host }}
-  {{- if .Values.ContextUrl.enable }}
+  {{- $hooks := (.Values.ExtensionHooks | default dict).enable }}
+  {{- if and $hooks .Values.Routes.tls (eq .Values.Routes.termination "passthrough") }}
+  {{- /* A passthrough Route cannot have a path (the router does not decrypt the traffic) */}}
+  {{- else if .Values.ContextUrl.enable }}
   path: {{ .Values.ContextUrl.appcontext }}
   {{- else }}
   path: /
@@ -28,6 +31,10 @@ spec:
     name: console-gateway-service
     weight: 100
   port:
+  {{- if $hooks }}
+    targetPort: {{ .Values.Routes.targetPort | default "8090" | quote }}
+  {{- include "imaging.routeTls" (dict "ctx" $ "indent" 2 "termination" .Values.Routes.termination "destinationCA" .Values.Routes.destinationCACertificate) }}
+  {{- else }}
     targetPort: '8090'
   {{- if .Values.Routes.tls }}
   tls:
@@ -36,9 +43,18 @@ spec:
     key: {{ .Values.tls.key | quote }}
     insecureEdgeTerminationPolicy: None
   {{- end }}
+  {{- end }}
   wildcardPolicy: None
 ---
-  {{- if .Values.ExtendProxy.enable }}
+  {{- /* Same host as FrontEndHost: served under /extendproxy next to the main route (prefix stripped).
+         Different host: dedicated host, served from "/".
+         Same host with a passthrough main Route: no extendproxy Route (the router does not see the path and the host
+         is already taken by the main Route); the pod of console-gateway-service routes /extendproxy (TLS sidecar). */}}
+  {{- $extSharedHost := eq .Values.ExtendProxy.exthostname (urlParse .Values.FrontEndHost).hostname }}
+  {{- $mainPassthrough := and $hooks .Values.Routes.tls (eq .Values.Routes.termination "passthrough") }}
+  {{- if and .Values.ExtendProxy.enable (not (and $extSharedHost $mainPassthrough)) }}
+  {{- $extHooks := (.Values.ExtensionHooks | default dict).enable }}
+  {{- $extPassthrough := and $extHooks .Values.Routes.tls (eq .Values.Routes.extendProxyTermination "passthrough") }}
 kind: Route
 apiVersion: route.openshift.io/v1
 metadata:
@@ -48,15 +64,31 @@ metadata:
   annotations:
     {{- include "imaging.metadata" (dict "ctx" $ "kind" "route" "component" "extendproxy" "field" "annotations" "indent" 4) }}
     haproxy.router.openshift.io/timeout: {{ .Values.ExtendProxy.timeoutSeconds }}s
+  {{- if $extSharedHost }}
+    # Rewrite path: /extendproxy/something -> /something
+    haproxy.router.openshift.io/rewrite-target: /
+  {{- end }}
 spec:
   host: {{ .Values.ExtendProxy.exthostname }}
+  {{- if $extPassthrough }}
+  {{- /* A passthrough Route cannot have a path */}}
+  {{- else if $extSharedHost }}
+  path: /extendproxy
+  {{- else }}
   path: /
+  {{- end }}
   to:
     kind: Service
     name: extendproxy
     weight: 100
   port:
+  {{- if $extHooks }}
+    {{- /* Routes.extendProxyTermination / extendProxyTargetPort / extendProxyDestinationCACertificate (ExtensionHooks) */}}
+    targetPort: {{ .Values.Routes.extendProxyTargetPort | default "8085" | quote }}
+  {{- include "imaging.routeTls" (dict "ctx" $ "indent" 2 "termination" .Values.Routes.extendProxyTermination "destinationCA" .Values.Routes.extendProxyDestinationCACertificate) }}
+  {{- else }}
     targetPort: '8085'
+    {{- /* extendproxy: always edge termination (Routes.termination only applies to the main Route) */}}
     {{- if .Values.Routes.tls }}
   tls:
     termination: edge
@@ -64,6 +96,7 @@ spec:
     key: {{ .Values.tls.key | quote }}
     insecureEdgeTerminationPolicy: None
     {{- end }}
+  {{- end }}
   wildcardPolicy: None
   {{- end }}
 {{- end }}

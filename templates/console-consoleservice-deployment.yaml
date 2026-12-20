@@ -14,6 +14,7 @@ spec:
     - name: "8091"
       port: 8091
       targetPort: 8091
+{{- include "imaging.extra" (dict "ctx" $ "component" "console-service" "field" "extraServicePorts" "indent" 4) }}
   selector:
     imaging.service: console-service
 ---
@@ -68,12 +69,17 @@ spec:
 {{- end }}
 {{- if .Values.EnforceBalancedAffinity }}
       affinity:
+        podAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            {{- toYaml .Values.podAffinityGroupConsole | nindent 12 }}
         podAntiAffinity:
           preferredDuringSchedulingIgnoredDuringExecution:
             {{- toYaml .Values.podAffinityGroupViewer | nindent 12 }}
 {{- end }}
 {{- include "imaging.podSecurityContext" (dict "ctx" $ "component" "console-service" "restricted" true "indent" 6) }}
+{{- include "imaging.priorityClassName" (dict "ctx" $ "component" "console-service" "indent" 6) }}
       initContainers:
+{{- include "imaging.extra" (dict "ctx" $ "component" "console-service" "field" "extraInitContainers" "indent" 6) }}
       - name: console-control-panel-healthcheck
         image: {{ .Values.InitUtilImage.name }}:{{ .Values.InitUtilImage.tag }}
         imagePullPolicy: "{{ .Values.InitUtilImage.pullPolicy }}"
@@ -98,19 +104,20 @@ spec:
               secretKeyRef:
                 name: {{ .Values.existingSecret | default "imaging-pwd-sec" }}
                 key: operator-db-password
+{{- include "imaging.pgSsl.env" (dict "ctx" $ "libpq" true "indent" 10) }}
         command:
         - /bin/sh
         - -c
         - |
           echo "Running context URL updates..."
 {{- if .Values.CustomPostgres.enable }}
-          psql -h {{ .Values.CustomPostgres.host }} -p {{ .Values.CustomPostgres.port }} -U operator -d postgres -f /home/imaging/sql/contexturl-controlpanel-update-script.sql
-          psql -h {{ .Values.CustomPostgres.host }} -p {{ .Values.CustomPostgres.port }} -U operator -d keycloak -f /home/imaging/sql/contexturl-keycloak-update-script.sql
-          psql -h {{ .Values.CustomPostgres.host }} -p {{ .Values.CustomPostgres.port }} -U operator -d postgres -f /home/imaging/sql/license-extend-update-script.sql
+          psql -h {{ .Values.CustomPostgres.host }} -p {{ .Values.CustomPostgres.port }} -U {{ .Values.DB_USER }} -d {{ .Values.DB_DATABASE }} -f /home/imaging/sql/contexturl-controlpanel-update-script.sql
+          {{ if ne .Values.KEYCLOAK_SCHEMA "public" }}PGOPTIONS="-c search_path={{ .Values.KEYCLOAK_SCHEMA }}" {{ end }}psql -h {{ .Values.CustomPostgres.host }} -p {{ .Values.CustomPostgres.port }} -U {{ .Values.DB_USER }} -d {{ .Values.KEYCLOAK_DB }} -f /home/imaging/sql/contexturl-keycloak-update-script.sql
+          psql -h {{ .Values.CustomPostgres.host }} -p {{ .Values.CustomPostgres.port }} -U {{ .Values.DB_USER }} -d {{ .Values.DB_DATABASE }} -f /home/imaging/sql/license-extend-update-script.sql
 {{- else }}
-          psql -h console-postgres -p 2285 -U operator -d postgres -f /home/imaging/sql/contexturl-controlpanel-update-script.sql
-          psql -h console-postgres -p 2285 -U operator -d keycloak -f /home/imaging/sql/contexturl-keycloak-update-script.sql
-          psql -h console-postgres -p 2285 -U operator -d postgres -f /home/imaging/sql/license-extend-update-script.sql
+          psql -h console-postgres -p 2285 -U {{ .Values.DB_USER }} -d {{ .Values.DB_DATABASE }} -f /home/imaging/sql/contexturl-controlpanel-update-script.sql
+          {{ if ne .Values.KEYCLOAK_SCHEMA "public" }}PGOPTIONS="-c search_path={{ .Values.KEYCLOAK_SCHEMA }}" {{ end }}psql -h console-postgres -p 2285 -U {{ .Values.DB_USER }} -d {{ .Values.KEYCLOAK_DB }} -f /home/imaging/sql/contexturl-keycloak-update-script.sql
+          psql -h console-postgres -p 2285 -U {{ .Values.DB_USER }} -d {{ .Values.DB_DATABASE }} -f /home/imaging/sql/license-extend-update-script.sql
 {{- end }}
           echo "Done."
 {{- include "imaging.containerSecurityContext" (dict "ctx" $ "component" "console-service" "restricted" true "indent" 8) }}
@@ -126,6 +133,7 @@ spec:
           - name: license-extend-update-script
             mountPath: /home/imaging/sql/license-extend-update-script.sql
             subPath: license-extend-update-script.sql
+{{- include "imaging.pgSsl.volumeMounts" (dict "ctx" $ "indent" 10) }}
       containers:
         - env:
 {{- range $key, $value := .Values.CONSOLESERVICE }}
@@ -144,9 +152,14 @@ spec:
               value: "8092"
             - name: LOGS_FOLDER
               value: /opt/cast/imaging-services/logs/console
+{{- include "imaging.pgSsl.env" (dict "ctx" $ "ini" true "libpq" false "indent" 12) }}
+{{- include "imaging.extra" (dict "ctx" $ "component" "console-service" "field" "extraEnv" "indent" 12) }}
           image: "{{ .Values.ConsoleServiceImage.name }}:{{ .Values.ConsoleServiceImage.tag}}"
           imagePullPolicy: "{{ .Values.ConsoleServiceImage.pullPolicy }}"
           name: console-service
+{{- if include "imaging.probes.override" (dict "ctx" $ "component" "console-service") }}
+{{- include "imaging.probes" (dict "ctx" $ "component" "console-service" "indent" 10) }}
+{{- else }}
           startupProbe:
             httpGet:
               path: /actuator/health/readiness
@@ -165,6 +178,7 @@ spec:
             timeoutSeconds: 10
             failureThreshold: 20
             successThreshold: 1
+{{- end }}
           ports:
             - containerPort: 8091
               protocol: TCP
@@ -175,7 +189,16 @@ spec:
               name: shared-datadir
             - mountPath: /opt/cast/imaging-services/logs/console
               name: consoleservice-logs
+{{- if .Values.ReadOnlyRootFilesystem }}
+            - name: tmp
+              mountPath: /tmp
+            - name: run
+              mountPath: /var/run
+{{- end }}
+{{- include "imaging.pgSsl.volumeMounts" (dict "ctx" $ "ini" true "indent" 12) }}
+{{- include "imaging.extra" (dict "ctx" $ "component" "console-service" "field" "extraVolumeMounts" "indent" 12) }}
 {{- include "imaging.containerSecurityContext" (dict "ctx" $ "component" "console-service" "restricted" true "indent" 10) }}
+{{- include "imaging.extra" (dict "ctx" $ "component" "console-service" "field" "extraContainers" "indent" 8) }}
       volumes:
         - name: shared-datadir
           persistentVolumeClaim:
@@ -192,10 +215,17 @@ spec:
         - name: license-extend-update-script
           configMap:
             name: license-extend-update-script
-      restartPolicy: Always
-{{- if .Values.ServiceAccountName }}
-      serviceAccountName: {{ .Values.ServiceAccountName }}
+{{- if .Values.ReadOnlyRootFilesystem }}
+        - name: tmp
+          emptyDir: {}
+        - name: run
+          emptyDir: {}
 {{- end }}
+{{- include "imaging.pgSsl.volumes" (dict "ctx" $ "ini" true "indent" 8) }}
+{{- include "imaging.extra" (dict "ctx" $ "component" "console-service" "field" "extraVolumes" "indent" 8) }}
+      restartPolicy: Always
+{{- include "imaging.serviceAccountName" (dict "ctx" $ "component" "console-service" "indent" 6) }}
+{{- include "imaging.hostAliases" (dict "ctx" $ "component" "console-service" "indent" 6) }}
 {{- if .Values.UseImagePullSecrets }}       
       imagePullSecrets:
         - name: imagepull-sec  

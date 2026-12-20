@@ -1,0 +1,578 @@
+# CAST Imaging on OpenShift - TLS between all the services of the namespace with Nginx sidecars (no product change).
+# Example values file for the chart extension hooks (ExtensionHooks.enable). See docs/tls-sidecar.md.
+#
+# Covers: Console, Viewer (server, api, etl, aimanager), Neo4j (http and bolt), MCP server, MCP Gatekeeper,
+# ExtendProxy, the keycloak-init Job, the OpenShift Routes (passthrough) and NetworkPolicies making TLS mandatory.
+#
+# Principle (each pod):
+#   - a native sidecar "tls-proxy" (Nginx, init container with restartPolicy: Always, so that it also serves the
+#     healthcheck init containers of the chart) started after "certs-init" (puts the certificate of the component
+#     in an in-memory volume: replace it with your certificate provider, e.g. Vault)
+#   - inbound: TLS on 8443 (and 8444/8445 for the pods exposing several ports) -> application on 127.0.0.1
+#   - outbound: hostAliases map the Service names to 127.0.0.1, where the sidecar listens on the usual ports
+#     (8098, 8083, 7687...) and forwards in TLS to <service>:<TLS port>, checking the certificate against the CA.
+#     The applications keep their configuration (Service names, HTTP / bolt).
+#   - Eureka: the services register with their Service name (resolved to 127.0.0.1 by the callers, hence through
+#     their sidecar). console-service and the analysis nodes register by pod IP by default: USE_IPADDRESS=false +
+#     HOST_CONSOLE / HOST_NODE make them register by name. Analysis node N is reached on 127.0.1.(N+1):8089 ->
+#     Service console-analysis-node-core-N-tls (one Service per node, created below).
+#   - Neo4j bolt (7687) is TCP: Nginx stream module (TLS on 8444 of the Neo4j pod).
+#   - Routes: passthrough for the main Route (gateway sidecar) and for the ExtendProxy Route (separate host). With
+#     ExtendProxy.exthostname = FrontEndHost hostname: no ExtendProxy Route, the gateway sidecar routes /extendproxy/.
+#   - No Imaging service is supposed to call another one through the public URL (FrontEndHost): no CA trust store.
+#   - NetworkPolicies: only the TLS ports of the sidecars (and PostgreSQL) are reachable from the other pods.
+# PostgreSQL is not proxied: embedded PostgreSQL with CastStorageService.ssl, or SSL of the external server.
+#
+# Prerequisites: certificates (see certs-init below; test certificates: docs/tls-sidecar/gen-test-certs.sh)
+# Usage: helm upgrade --install ... -f <your values> -f docs/tls-sidecar/values-tls-sidecar.yaml
+#        (with --reuse-values on an existing release)
+ExtensionHooks:
+  enable: true
+
+# Vault PKI with the Kubernetes auth method: ServiceAccount of the pods (its token authenticates the Vault init
+# container replacing certs-init), see docs/tls-sidecar.md. componentExtras.<component>.serviceAccountName overrides
+# it per component.
+# ServiceAccountName: imaging-vault
+
+Routes:
+  termination: passthrough
+  targetPort: https
+  extendProxyTermination: passthrough
+  extendProxyTargetPort: https
+
+# Parameters of this example (not chart parameters: only used by the templates of this file)
+tlsSidecar:
+  # HTTP services: name = Service name used by the applications, port = Service port, appPort = port of the
+  # application in its pod (inbound target), tlsPort = TLS port of the sidecar of the pod (default 8443),
+  # component = component (pod) serving it
+  services:
+    - {name: console-gateway-service, component: console-gateway-service, port: 8090, appPort: 8090}
+    - {name: console-control-panel, component: console-control-panel, port: 8098, appPort: 8098}
+    - {name: console-authentication-service, component: console-authentication-service, port: 8092, appPort: 8092}
+    - {name: console-service, component: console-service, port: 8091, appPort: 8091}
+    - {name: console-sso-service, component: console-sso-service, port: 8096, appPort: 8080}
+    - {name: console-dashboards, component: console-dashboards, port: 8097, appPort: 8097}
+    - {name: viewer-server, component: viewer-server, port: 8083, appPort: 8080}
+    - {name: viewer-server, component: viewer-server, port: 9000, appPort: 9000, tlsPort: 8444}
+    - {name: viewer-api, component: viewer-api, port: 8070, appPort: 8070}
+    - {name: viewer-etl, component: viewer-etl, port: 9001, appPort: 9001}
+    - {name: viewer-aimanager, component: viewer-aimanager, port: 8082, appPort: 8082}
+    - {name: viewer-aimanager, component: viewer-aimanager, port: 8286, appPort: 8286, tlsPort: 8444}
+    - {name: viewer-aimanager, component: viewer-aimanager, port: 8030, appPort: 8030, tlsPort: 8445}
+    - {name: viewer-neo4j, component: viewer-neo4j, port: 7474, appPort: 7474}
+    # go-server of the Neo4j image (viewer-etl: application export/import, Neo4j backup, logs, upgrade/migration)
+    - {name: viewer-neo4j, component: viewer-neo4j, port: 8888, appPort: 8888, tlsPort: 8445}
+    - {name: mcp-server, component: mcp-server, port: 8285, appPort: 8285}
+    - {name: mcp-server-gatekeeper, component: mcp-server-gatekeeper, port: 8283, appPort: 8283}
+    - {name: extendproxy, component: extendproxy, port: 8085, appPort: 8085}
+  # TCP services (TLS with the Nginx stream module)
+  tcpServices:
+    - {name: console-control-panel, component: console-control-panel, port: 2381, appPort: 2381, tlsPort: 8444}
+    - {name: viewer-neo4j, component: viewer-neo4j, port: 7687, appPort: 7687, tlsPort: 8444}
+  # Components with a sidecar
+  components: [console-gateway-service, console-control-panel, console-authentication-service, console-service,
+               console-sso-service, console-dashboards, console-analysis-node,
+               viewer-server, viewer-api, viewer-etl, viewer-aimanager, viewer-neo4j,
+               mcp-server, mcp-server-gatekeeper, extendproxy, keycloak-init]
+  # Inbound TLS ports without Service name (no outbound listener in the other pods): the Kubernetes probes of an
+  # application listening on 127.0.0.1 only go through the sidecar
+  inboundOnly:
+    - {component: console-sso-service, name: keycloak-management, appPort: 9000, tlsPort: 8444}   # /auth/health/*
+  # Local ports used by the application of a component: no outbound listener on them in its pod
+  # (Keycloak management port 9000 = viewer-server:9000)
+  exclude:
+    console-sso-service: [9000]
+  # Analysis nodes reachable through the sidecars: must be >= AnalysisNodeReplicaCount (or the maximum number of nodes
+  # with AnalysisNodeAutoscaling); keep the 127.0.1.x hostAliases below consistent (one entry per node)
+  analysisNodes: 4
+  nodeAppPort: 8089
+  # Certificate presented to the browsers on the public hostname (passthrough Routes: console-gateway-service, and
+  # extendproxy on its own hostname). false: tls.crt (internal certificate, whose SANs must then contain the public
+  # hostname). true: public.crt / public.key in /certs (e.g. certificate of a public or enterprise CA, full chain),
+  # copied by this example from the Secret tls-sidecar-public-<component> if it exists (one certificate per
+  # component), else from the Secret tls-sidecar-public (shared). Both of type kubernetes.io/tls.
+  publicCertificate: false
+
+  extras: &tlsExtras
+    extraInitContainers:
+      # Certificate source. CONTRACT: before tls-proxy starts, /certs (in-memory volume "certs") must contain
+      #   tls.crt / tls.key: certificate of the component (SAN: see docs/tls-sidecar.md) and its key
+      #   ca.crt: CA that signed the certificates of all the components (used to check the peers)
+      #   public.crt / public.key (tlsSidecar.publicCertificate: true, components serving a public hostname only):
+      #     certificate presented to the browsers and its key
+      # This example copies them from the Secret tls-sidecar-certs (keys <component>.crt / <component>.key / ca.crt)
+      # and from the Secret tls-sidecar-public-<component>, else tls-sidecar-public (keys tls.crt / tls.key).
+      # Replace this init container with your own (e.g. Vault agent / Vault PKI init container writing to /certs).
+      - name: certs-init
+        image: registry.access.redhat.com/ubi9/nginx-124
+        env:
+          - name: COMPONENT
+            value: "{{ .Component }}"
+          - name: PUBLIC   # "true": copy the public certificate (component serving a public hostname)
+            value: '{{ and .Values.tlsSidecar.publicCertificate (or (eq .Component "console-gateway-service") (and (eq .Component "extendproxy") (ne .Values.ExtendProxy.exthostname (urlParse .Values.FrontEndHost).hostname))) }}'
+        command:
+          - sh
+          - -c
+          - |
+            set -e
+            cp /source/ca.crt /certs/ca.crt
+            cp /source/$COMPONENT.crt /certs/tls.crt
+            cp /source/$COMPONENT.key /certs/tls.key
+            chmod 0400 /certs/tls.key
+            if [ "$PUBLIC" = true ]; then
+              src=/public-own
+              [ -f $src/tls.crt ] || src=/public
+              if [ ! -f $src/tls.crt ]; then echo "ERROR: tlsSidecar.publicCertificate is true but neither the Secret tls-sidecar-public-$COMPONENT nor tls-sidecar-public exists" >&2; exit 1; fi
+              echo "public certificate from $src"
+              cp $src/tls.crt /certs/public.crt
+              cp $src/tls.key /certs/public.key
+              chmod 0400 /certs/public.key
+            fi
+            ls -l /certs
+        securityContext: &sc
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+          runAsNonRoot: true
+          readOnlyRootFilesystem: true
+          seccompProfile:
+            type: RuntimeDefault
+        resources:
+          requests: {cpu: 10m, memory: 16Mi}
+          limits: {cpu: 100m, memory: 64Mi}
+        volumeMounts:
+          - {name: certs-source, mountPath: /source, readOnly: true}
+          - {name: certs-public, mountPath: /public, readOnly: true}
+          - {name: certs-public-own, mountPath: /public-own, readOnly: true}
+          - {name: certs, mountPath: /certs}
+      # TLS sidecar (native sidecar: started before the next init containers, stopped after the application)
+      - name: tls-proxy
+        image: registry.access.redhat.com/ubi9/nginx-124
+        restartPolicy: Always
+        command: ["nginx", "-e", "/dev/stderr", "-c", "/etc/nginx-tls/{{ .Component }}.conf", "-g", "daemon off;"]
+        ports:
+          - {name: https, containerPort: 8443}
+        startupProbe:
+          tcpSocket: {port: 8443}
+          periodSeconds: 1
+          failureThreshold: 30
+        livenessProbe:
+          tcpSocket: {port: 8443}
+          periodSeconds: 20
+        securityContext: *sc
+        resources:
+          requests: {cpu: 50m, memory: 32Mi}
+          limits: {cpu: 500m, memory: 128Mi}
+        volumeMounts:
+          - {name: certs, mountPath: /certs, readOnly: true}
+          - {name: tls-proxy-conf, mountPath: /etc/nginx-tls, readOnly: true}
+          - {name: tls-proxy-tmp, mountPath: /tmp}
+    extraContainers: []
+    # Explicit empty lists: with --reuse-values, a field absent here would keep its value from the previous release
+    extraEnv: []
+    extraVolumeMounts: []
+    extraVolumes:
+      - name: certs-source
+        secret:
+          secretName: tls-sidecar-certs
+          defaultMode: 0440
+      - name: certs-public   # optional: used only with tlsSidecar.publicCertificate: true (shared certificate)
+        secret:
+          secretName: tls-sidecar-public
+          optional: true
+          defaultMode: 0440
+      - name: certs-public-own   # optional: certificate of this component only (takes precedence)
+        secret:
+          secretName: tls-sidecar-public-{{ .Component }}
+          optional: true
+          defaultMode: 0440
+      - name: certs
+        emptyDir: {medium: Memory, sizeLimit: 1Mi}
+      - name: tls-proxy-conf
+        configMap:
+          name: tls-proxy-conf
+      - name: tls-proxy-tmp
+        emptyDir: {sizeLimit: 256Mi}
+    extraServicePorts:
+      - {name: https, port: 8443, targetPort: 8443, protocol: TCP}
+    # Service names -> local sidecar (PostgreSQL excluded: native SSL)
+    hostAliases:
+      - ip: 127.0.0.1
+        hostnames: [console-gateway-service, console-control-panel, console-authentication-service, console-service,
+                    console-sso-service, console-dashboards, viewer-server, viewer-api, viewer-etl, viewer-aimanager,
+                    viewer-neo4j, mcp-server, mcp-server-gatekeeper, extendproxy]
+      - {ip: 127.0.1.1, hostnames: [console-analysis-node-core-0]}
+      - {ip: 127.0.1.2, hostnames: [console-analysis-node-core-1]}
+      - {ip: 127.0.1.3, hostnames: [console-analysis-node-core-2]}
+      - {ip: 127.0.1.4, hostnames: [console-analysis-node-core-3]}
+
+componentExtras:
+  # Console components: the application listens on 127.0.0.1 only (no clear-text port on the pod IP), so its
+  # probes go through the sidecar (HTTPS, the kubelet does not check the certificate). The Viewer components keep
+  # listening on all interfaces (listen address not configurable for some of them): the NetworkPolicies protect them.
+  console-gateway-service:
+    <<: *tlsExtras
+    extraEnv:
+      - {name: SERVER_ADDRESS, value: 127.0.0.1}
+    probes:
+      startupProbe: {httpGet: {path: /actuator/health, port: 8443, scheme: HTTPS}, initialDelaySeconds: 30, periodSeconds: 10, timeoutSeconds: 10, failureThreshold: 20}
+      livenessProbe: {httpGet: {path: /actuator/health, port: 8443, scheme: HTTPS}, periodSeconds: 10, timeoutSeconds: 10, failureThreshold: 20}
+  console-authentication-service:
+    <<: *tlsExtras
+    extraEnv:
+      - {name: SERVER_ADDRESS, value: 127.0.0.1}
+    probes:
+      startupProbe: {httpGet: {path: /actuator/health, port: 8443, scheme: HTTPS}, initialDelaySeconds: 30, periodSeconds: 10, timeoutSeconds: 10, failureThreshold: 30}
+      livenessProbe: {httpGet: {path: /actuator/health, port: 8443, scheme: HTTPS}, periodSeconds: 10, timeoutSeconds: 10, failureThreshold: 20}
+  console-sso-service:
+    <<: *tlsExtras
+    extraEnv:
+      - {name: KC_HTTP_HOST, value: 127.0.0.1}   # HTTP and management (9000) interfaces
+    probes:   # management port 9000 through the sidecar (tlsSidecar.inboundOnly: 8444)
+      startupProbe: {httpGet: {path: /auth/health/ready, port: 8444, scheme: HTTPS}, initialDelaySeconds: 30, periodSeconds: 10, timeoutSeconds: 10, failureThreshold: 20}
+      livenessProbe: {httpGet: {path: /auth/health/ready, port: 8444, scheme: HTTPS}, periodSeconds: 10, timeoutSeconds: 10, failureThreshold: 20}
+  console-dashboards:   # no probe in the chart
+    <<: *tlsExtras
+    extraEnv:
+      - {name: SERVER_ADDRESS, value: 127.0.0.1}
+  console-control-panel:
+    <<: *tlsExtras
+    extraServicePorts:
+      - {name: https, port: 8443, targetPort: 8443, protocol: TCP}
+      - {name: activemq-tls, port: 8444, targetPort: 8444, protocol: TCP}
+    extraEnv:
+      - {name: SERVER_ADDRESS, value: 127.0.0.1}
+      # Embedded ActiveMQ broker (spring.activemq.broker-url, default tcp://0.0.0.0:2381)
+      - {name: SPRING_ACTIVEMQ_BROKERURL, value: "tcp://127.0.0.1:2381"}
+    probes:
+      startupProbe: {httpGet: {path: /actuator/health/readiness, port: 8443, scheme: HTTPS}, initialDelaySeconds: 30, periodSeconds: 10, timeoutSeconds: 10, failureThreshold: 30}
+      livenessProbe: {httpGet: {path: /actuator/health/liveness, port: 8443, scheme: HTTPS}, periodSeconds: 10, timeoutSeconds: 10, failureThreshold: 20}
+  console-service:
+    <<: *tlsExtras
+    extraEnv:
+      # Register in Eureka by name (default: pod IP, which would bypass the sidecars)
+      - {name: USE_IPADDRESS, value: "false"}
+      - {name: HOST_CONSOLE, value: console-service}
+      - {name: SERVER_ADDRESS, value: 127.0.0.1}
+    probes:
+      startupProbe: {httpGet: {path: /actuator/health/readiness, port: 8443, scheme: HTTPS}, initialDelaySeconds: 30, periodSeconds: 10, timeoutSeconds: 10, failureThreshold: 20}
+      livenessProbe: {httpGet: {path: /actuator/health/liveness, port: 8443, scheme: HTTPS}, periodSeconds: 10, timeoutSeconds: 10, failureThreshold: 20}
+  console-analysis-node:
+    <<: *tlsExtras
+    extraServicePorts: []   # one Service per node instead (below)
+    extraEnv:
+      - {name: USE_IPADDRESS, value: "false"}
+      - name: HOST_NODE
+        valueFrom:
+          fieldRef: {fieldPath: metadata.name}
+      - {name: SERVER_ADDRESS, value: 127.0.0.1}
+    probes:
+      startupProbe: {httpGet: {path: /actuator/health/readiness, port: 8443, scheme: HTTPS}, initialDelaySeconds: 30, periodSeconds: 10, timeoutSeconds: 10, failureThreshold: 30}
+      livenessProbe: {httpGet: {path: /actuator/health/liveness, port: 8443, scheme: HTTPS}, periodSeconds: 10, timeoutSeconds: 10, failureThreshold: 20}
+  viewer-server:
+    <<: *tlsExtras
+    extraServicePorts:
+      - {name: https, port: 8443, targetPort: 8443, protocol: TCP}
+      - {name: login-tls, port: 8444, targetPort: 8444, protocol: TCP}
+  viewer-api: *tlsExtras
+  viewer-etl: *tlsExtras
+  viewer-aimanager:
+    <<: *tlsExtras
+    extraServicePorts:
+      - {name: https, port: 8443, targetPort: 8443, protocol: TCP}
+      - {name: graphrag-tls, port: 8444, targetPort: 8444, protocol: TCP}
+      - {name: agents-tls, port: 8445, targetPort: 8445, protocol: TCP}
+  viewer-neo4j:
+    <<: *tlsExtras
+    extraServicePorts:   # "https" is already the name of the Neo4j port 7473
+      - {name: browser-tls, port: 8443, targetPort: 8443, protocol: TCP}
+      - {name: bolt-tls, port: 8444, targetPort: 8444, protocol: TCP}
+      - {name: fileserver-tls, port: 8445, targetPort: 8445, protocol: TCP}
+  # No CA trust store: the license check of the Semantic MCP server calls the Console through the internal Services
+  # from imaging-mcp-server 3.1.1 (earlier versions call the public URL)
+  mcp-server: *tlsExtras
+  mcp-server-gatekeeper:
+    <<: *tlsExtras
+    extraEnv:
+      - {name: MCP_SERVER_BIND_HOST, value: 127.0.0.1}
+    probes:
+      startupProbe: {httpGet: {path: /mcp/healthcheck, port: 8443, scheme: HTTPS}, initialDelaySeconds: 15, periodSeconds: 10, timeoutSeconds: 10, failureThreshold: 30}
+      livenessProbe: {httpGet: {path: /mcp/healthcheck, port: 8443, scheme: HTTPS}, periodSeconds: 30, timeoutSeconds: 10, failureThreshold: 5}
+  extendproxy: *tlsExtras   # listens on all interfaces (listen address not configurable): NetworkPolicies
+  # Job run at each install/upgrade: calls console-sso-service:8096 (Keycloak admin API) -> through the sidecar too
+  # (native sidecar: stopped when the Job container ends)
+  keycloak-init: *tlsExtras
+
+extraObjects:
+  # One Service per analysis node, target of the sidecars of the callers
+  - |
+    {{- range $i := until (int .Values.tlsSidecar.analysisNodes) }}
+    ---
+    apiVersion: v1
+    kind: Service
+    metadata:
+      name: console-analysis-node-core-{{ $i }}-tls
+      namespace: {{ $.Release.Namespace }}
+    spec:
+      selector:
+        statefulset.kubernetes.io/pod-name: console-analysis-node-core-{{ $i }}
+      ports:
+        - {name: https, port: 8443, targetPort: 8443, protocol: TCP}
+    {{- end }}
+  # NetworkPolicies: make TLS mandatory. The applications still listen in clear text on their pod IP; only the TLS
+  # ports of the sidecars (and PostgreSQL, native SSL) are reachable from other pods. Ingress only (egress unchanged).
+  # Traffic inside a pod (application <-> its sidecar on 127.0.0.1) is not filtered by NetworkPolicies.
+  - |
+    apiVersion: networking.k8s.io/v1
+    kind: NetworkPolicy
+    metadata:
+      name: tls-sidecars-only
+      namespace: {{ .Release.Namespace }}
+    spec:
+      podSelector: {}
+      policyTypes: [Ingress]
+      ingress:
+        # Between the pods of the namespace: TLS ports of the sidecars only
+        - from:
+            - podSelector: {}
+          ports:
+            - {protocol: TCP, port: 8443}
+            - {protocol: TCP, port: 8444}
+            - {protocol: TCP, port: 8445}
+        # OpenShift router (passthrough Routes to the gateway / extendproxy sidecars). host-network: router
+        # published with HostNetwork (CRC, some bare metal clusters)
+        - from:
+            - namespaceSelector:
+                matchLabels:
+                  policy-group.network.openshift.io/ingress: ""
+            - namespaceSelector:
+                matchLabels:
+                  policy-group.network.openshift.io/host-network: ""
+          ports:
+            - {protocol: TCP, port: 8443}
+  - |
+    apiVersion: networking.k8s.io/v1
+    kind: NetworkPolicy
+    metadata:
+      name: postgres-ssl
+      namespace: {{ .Release.Namespace }}
+    spec:
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/name: console-postgres
+      policyTypes: [Ingress]
+      ingress:
+        # PostgreSQL: native SSL (CastStorageService.ssl: pg_hba accepts only hostssl from the other pods)
+        - from:
+            - podSelector: {}
+          ports:
+            - {protocol: TCP, port: 5432}
+  # Nginx configuration of the sidecar of each component (key <component>.conf)
+  - |
+    {{- $ns := .Release.Namespace }}
+    {{- $p := .Values.tlsSidecar }}
+    {{- $timeout := .Values.NetworkTimeoutSeconds }}
+    {{- $front := (urlParse .Values.FrontEndHost).hostname }}
+    {{- $ext := .Values.ExtendProxy.exthostname }}
+    {{- /* ExtendProxy on the FrontEndHost hostname: no extendproxy Route (passthrough), the gateway sidecar routes
+           /extendproxy/ to extendproxy (prefix stripped, as the router does in edge mode) */}}
+    {{- $extShared := and .Values.ExtendProxy.enable (eq $ext $front) }}
+    {{- $extTimeout := .Values.ExtendProxy.timeoutSeconds }}
+    {{- /* Components not deployed: no sidecar configuration, no outbound listener (Nginx resolves the upstream
+           names at start: a missing Service would prevent it from starting) */}}
+    {{- $off := list }}
+    {{- if not .Values.Viewer.enable }}{{ $off = list "viewer-server" "viewer-api" "viewer-etl" "viewer-aimanager" "viewer-neo4j" "mcp-server" }}{{ end }}
+    {{- if not .Values.McpServer.enable }}{{ $off = append $off "mcp-server" }}{{ end }}
+    {{- if not .Values.McpServerGatekeeper.enable }}{{ $off = append $off "mcp-server-gatekeeper" }}{{ end }}
+    {{- if not .Values.ExtendProxy.enable }}{{ $off = append $off "extendproxy" }}{{ end }}
+    {{- $comps := list }}{{ range $p.components }}{{ if not (has . $off) }}{{ $comps = append $comps . }}{{ end }}{{ end }}
+    {{- $svcs := list }}{{ range $p.services }}{{ if not (has .component $off) }}{{ $svcs = append $svcs . }}{{ end }}{{ end }}
+    {{- $tcps := list }}{{ range $p.tcpServices }}{{ if not (has .component $off) }}{{ $tcps = append $tcps . }}{{ end }}{{ end }}
+    apiVersion: v1
+    kind: ConfigMap
+    metadata:
+      name: tls-proxy-conf
+      namespace: {{ $ns }}
+    data:
+    {{- range $c := $comps }}
+    {{- $ex := list }}
+    {{- range (index ($p.exclude | default dict) $c | default list) }}{{ $ex = append $ex (toString .) }}{{ end }}
+    {{- $own := list }}
+    {{- range $svcs }}{{ if eq .component $c }}{{ $own = append $own . }}{{ end }}{{ end }}
+    {{- range $p.inboundOnly }}{{ if eq .component $c }}{{ $own = append $own (merge (dict "localHost" true) .) }}{{ end }}{{ end }}
+    {{- if eq $c "console-analysis-node" }}
+    {{- $own = list (dict "name" "console-analysis-node" "port" $p.nodeAppPort "appPort" $p.nodeAppPort) }}
+    {{- end }}
+      {{ $c }}.conf: |
+        # Sidecar of {{ $c }} (generated by Helm)
+        load_module /usr/lib64/nginx/modules/ngx_stream_module.so;
+        worker_processes 1;
+        pid /tmp/nginx.pid;
+        error_log /dev/stderr warn;
+        events { worker_connections 1024; }
+
+        http {
+          log_format tls '$time_iso8601 http $server_addr:$server_port <- $remote_addr "$request" $status $body_bytes_sent ${request_time}s -> $upstream_addr';
+          access_log /dev/stdout tls;
+          # Read-only root filesystem: temporary files in /tmp (emptyDir)
+          client_body_temp_path /tmp/client_body;
+          proxy_temp_path /tmp/proxy;
+          fastcgi_temp_path /tmp/fastcgi;
+          uwsgi_temp_path /tmp/uwsgi;
+          scgi_temp_path /tmp/scgi;
+
+          client_max_body_size 0;
+          proxy_http_version 1.1;
+          proxy_buffering off;
+          proxy_request_buffering off;
+          proxy_read_timeout {{ $timeout }}s;
+          proxy_send_timeout {{ $timeout }}s;
+          map $http_upgrade $connection_upgrade { default upgrade; '' close; }
+          proxy_set_header Host $http_host;
+          proxy_set_header Upgrade $http_upgrade;
+          proxy_set_header Connection $connection_upgrade;
+
+          # TLS server side (inbound)
+          ssl_certificate     /certs/tls.crt;
+          ssl_certificate_key /certs/tls.key;
+          ssl_protocols TLSv1.2 TLSv1.3;
+          # TLS client side (outbound): server certificate checked against the CA
+          proxy_ssl_trusted_certificate /certs/ca.crt;
+          proxy_ssl_verify on;
+          proxy_ssl_verify_depth 2;
+          proxy_ssl_server_name on;
+          proxy_ssl_protocols TLSv1.2 TLSv1.3;
+    {{- range $s := $own }}
+
+          # Inbound: TLS {{ $s.tlsPort | default 8443 }} -> {{ $s.name }}:{{ $s.port }} (application on 127.0.0.1:{{ $s.appPort }})
+          server {
+            listen {{ $s.tlsPort | default 8443 }} ssl;
+            location / {
+              proxy_pass http://127.0.0.1:{{ $s.appPort }};
+    {{- if $s.localHost }}
+              # Probes: Host = local address (Keycloak management interface rejects other hosts with 400)
+              proxy_set_header Host 127.0.0.1:{{ $s.appPort }};
+    {{- end }}
+            }
+          }
+    {{- end }}
+    {{- if not $own }}
+
+          # No inbound service (client only, e.g. a Job): TLS listener for the startup/liveness probes only
+          server {
+            listen 8443 ssl;
+            return 404;
+          }
+    {{- end }}
+    {{- $public := "" }}
+    {{- if eq $c "console-gateway-service" }}{{ $public = $front }}{{ end }}
+    {{- if and (eq $c "extendproxy") (not $extShared) }}{{ $public = $ext }}{{ end }}
+    {{- if $public }}
+
+          # Inbound from the browser (passthrough Route): set the headers usually set by the OpenShift router
+          server {
+            listen 8443 ssl;
+            server_name {{ $public }};
+    {{- if $p.publicCertificate }}
+            ssl_certificate     /certs/public.crt;   # certificate of the public hostname (tlsSidecar.publicCertificate)
+            ssl_certificate_key /certs/public.key;
+    {{- end }}
+    {{- if and $extShared (eq $c "console-gateway-service") }}
+            # ExtendProxy served on the same hostname: https://{{ $front }}/extendproxy/ -> extendproxy (TLS, checked)
+            location = /extendproxy { return 301 https://$host/extendproxy/; }   # not the sidecar port (8443)
+            location /extendproxy/ {
+              proxy_pass https://extendproxy.{{ $ns }}.svc.cluster.local:8443/;
+              proxy_ssl_name extendproxy;
+              proxy_read_timeout {{ $extTimeout }}s;
+              proxy_send_timeout {{ $extTimeout }}s;
+              proxy_set_header Host $host;
+              proxy_set_header X-Forwarded-Proto https;
+              proxy_set_header X-Forwarded-Host $host;
+              proxy_set_header X-Forwarded-Port 443;
+              proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+              proxy_set_header Upgrade $http_upgrade;
+              proxy_set_header Connection $connection_upgrade;
+            }
+    {{- end }}
+            location / {
+              proxy_pass http://127.0.0.1:{{ (index $own 0).appPort }};
+              proxy_set_header Host $host;
+              proxy_set_header X-Forwarded-Proto https;
+              proxy_set_header X-Forwarded-Host $host;
+              proxy_set_header X-Forwarded-Port 443;
+              proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+              proxy_set_header Forwarded "for=$remote_addr;host=$host;proto=https";
+              proxy_set_header Upgrade $http_upgrade;
+              proxy_set_header Connection $connection_upgrade;
+            }
+          }
+    {{- end }}
+    {{- range $s := $svcs }}
+    {{- if has (toString $s.port) $ex }}
+          # {{ $s.name }}:{{ $s.port }}: port used by the application of this pod, no outbound listener
+    {{- else if ne $s.component $c }}
+          # Outbound: {{ $s.name }}:{{ $s.port }} (hostAliases -> 127.0.0.1) -> TLS {{ $s.tlsPort | default 8443 }}
+          server {
+            listen 127.0.0.1:{{ $s.port }};
+            location / {
+              proxy_pass https://{{ $s.name }}.{{ $ns }}.svc.cluster.local:{{ $s.tlsPort | default 8443 }};
+              proxy_ssl_name {{ $s.name }};
+            }
+          }
+    {{- else if ne (int $s.port) (int $s.appPort) }}
+          # Own Service port -> application
+          server {
+            listen 127.0.0.1:{{ $s.port }};
+            location / { proxy_pass http://127.0.0.1:{{ $s.appPort }}; }
+          }
+    {{- end }}
+    {{- end }}
+    {{- if ne $c "console-analysis-node" }}
+    {{- range $i := until (int $p.analysisNodes) }}
+          # Outbound: analysis node {{ $i }} (registered in Eureka as console-analysis-node-core-{{ $i }} -> 127.0.1.{{ add $i 1 }})
+          server {
+            listen 127.0.1.{{ add $i 1 }}:{{ $p.nodeAppPort }};
+            location / {
+              proxy_pass https://console-analysis-node-core-{{ $i }}-tls.{{ $ns }}.svc.cluster.local:8443;
+              proxy_ssl_name console-analysis-node-core-{{ $i }};
+            }
+          }
+    {{- end }}
+    {{- end }}
+        }
+
+        stream {
+          log_format tcp '$time_iso8601 tcp $server_addr:$server_port <- $remote_addr $status $bytes_sent/$bytes_received ${session_time}s -> $upstream_addr';
+          access_log /dev/stdout tcp;
+          # Pooled connections (Neo4j bolt drivers, ActiveMQ) stay idle for a long time: the default (10m) would cut
+          # them and the client would reuse a dead connection (broken pipe). Drivers renew them after 1h.
+          proxy_timeout 2h;
+          ssl_certificate     /certs/tls.crt;
+          ssl_certificate_key /certs/tls.key;
+          ssl_protocols TLSv1.2 TLSv1.3;
+          proxy_ssl_trusted_certificate /certs/ca.crt;
+          proxy_ssl_verify on;
+          proxy_ssl_verify_depth 2;
+          proxy_ssl_server_name on;
+          proxy_ssl_protocols TLSv1.2 TLSv1.3;
+    {{- range $t := $tcps }}
+    {{- if has (toString $t.port) $ex }}
+          # {{ $t.name }}:{{ $t.port }}: port used by the application of this pod, no outbound listener
+    {{- else if eq $t.component $c }}
+          # Inbound: TLS {{ $t.tlsPort }} -> {{ $t.name }} on 127.0.0.1:{{ $t.appPort }}
+          server {
+            listen {{ $t.tlsPort }} ssl;
+            proxy_pass 127.0.0.1:{{ $t.appPort }};
+          }
+    {{- else }}
+          # Outbound: {{ $t.name }}:{{ $t.port }} (hostAliases -> 127.0.0.1) -> TLS {{ $t.tlsPort }}
+          server {
+            listen 127.0.0.1:{{ $t.port }};
+            proxy_pass {{ $t.name }}.{{ $ns }}.svc.cluster.local:{{ $t.tlsPort }};
+            proxy_ssl on;
+            proxy_ssl_name {{ $t.name }};
+          }
+    {{- end }}
+    {{- end }}
+        }
+    {{- end }}
