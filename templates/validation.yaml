@@ -133,6 +133,12 @@
   {{- end }}
 {{- end }}
 
+{{/* AnalysisNodeAutoscaling is not supported with ExtensionHooks: the autoscaler has no extension hooks (no TLS
+     sidecar) and calls console-service in clear text, which the TLS sidecar setup blocks */}}
+{{- if and (.Values.ExtensionHooks | default dict).enable (.Values.AnalysisNodeAutoscaling | default dict).enabled }}
+  {{- fail "ERROR: AnalysisNodeAutoscaling.enabled is not supported with ExtensionHooks.enable: true (the autoscaler has no extension hooks, e.g. no TLS sidecar)." }}
+{{- end }}
+
 {{/* Routes.termination */}}
 {{- $termination := .Values.Routes.termination | default "edge" }}
 {{- if not (has $termination (list "edge" "passthrough" "reencrypt")) }}
