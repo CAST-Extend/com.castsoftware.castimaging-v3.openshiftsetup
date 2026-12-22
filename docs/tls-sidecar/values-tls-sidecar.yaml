@@ -151,7 +151,7 @@ tlsSidecar:
         restartPolicy: Always
         command: ["nginx", "-e", "/dev/stderr", "-c", "/etc/nginx-tls/{{ .Component }}.conf", "-g", "daemon off;"]
         ports:
-          - {name: https, containerPort: 8443}
+          - {name: tls-proxy, containerPort: 8443}   # not "https": already used by viewer-neo4j (7473)
         startupProbe:
           tcpSocket: {port: 8443}
           periodSeconds: 1
